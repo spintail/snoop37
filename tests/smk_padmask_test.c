@@ -98,6 +98,18 @@ int main(void)
     run(two, 2, 200, 120);
     check(presses == 2, "two soft taps 50 ms apart: two hits");
 
+    /* holding a pad: one note, however long it is held (the mask never reads a held level as a new hit) */
+    reset();
+    for (i = 0; i < 500; i++)
+        sample(500, i);
+    check(presses == 1, "a pad held down: one hit, no repeat");
+
+    /* light taps: the small ring must not come back as more hits */
+    run(one, 1, 60, 200);
+    check(presses == 1, "a light tap: one hit");
+    run(two, 2, 60, 200);
+    check(presses == 2, "two light taps 50 ms apart: two hits");
+
     /* idle samples before the tap: the latency is still three samples above the baseline */
     reset();
     for (i = 0; i < 10; i++)

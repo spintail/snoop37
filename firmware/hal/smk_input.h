@@ -473,11 +473,12 @@ static void fm1__frame(void)
 /* The mask after a hit. A piezo pad rings: a hard tap's lobes cross the release level again and again,
  * so a release on two low samples followed by the next lobe was a second note (the double trigger).
  * The ring's envelope is followed window by window (its largest sample; it only falls), and a pad is
- * masked until it has fallen to SMK_PAD_OFF. A re-attack that clears the envelope by a quarter plus
- * SMK_PAD_RETRIG is a fresh hit, played at once: the first hit's latency is untouched, and a quick
- * second hit is not held off, while the ring itself never clears its own envelope. */
+ * masked until a whole window is quiet. A pad still held is one note, however its pressure moves:
+ * only after it is let go can a re-attack that clears the envelope by a quarter plus SMK_PAD_RETRIG
+ * play a fresh hit at once. The first hit's latency is untouched, and a quick second hit is not held
+ * off, while the ring itself never clears its own envelope. */
 #define SMK_PAD_WIN 10u           /* samples a window lasts (~24 ms) */
-#define SMK_PAD_RETRIG 48u         /* a re-attack clears the envelope by this, and a quarter of it */
+#define SMK_PAD_RETRIG 8u          /* a re-attack clears the envelope by this, and a quarter of it */
 #define SMK_PAD_EDECAY 7u          /* the envelope between windows: ~0.8 % a sample */
 
 static void smk__padq(uint32_t pad, uint32_t vel)     /* a pad hit (vel) or release (0): its white key */
@@ -567,12 +568,15 @@ static void smk__pad(uint32_t p, uint32_t raw)
             fm1_in.pad_wmax[p] = 0;
             if (e == 0xFFFFu) {                             /* the hit's first window: the envelope's start */
                 e = m;
-            } else if (m > e + e / 4u + SMK_PAD_RETRIG) {   /* fresh energy, not the ring: a new hit */
+            } else if (st == 0x81u &&
+                       m > e + e / 4u + ((uint32_t)fm1_in.pad_peak[p] - base) / 8u + SMK_PAD_RETRIG) {
+                /* let go, and fresh energy over the ring: a new hit. The margin grows with the hit,
+                 * so a light one re-arms easily. A pad still held is one note, however its pressure
+                 * moves: no re-trigger there */
                 uint32_t pk = m + base > 1023u ? 1023u : m + base;
-                if (st == 0x80u)
-                    smk__padq(p, 0);
                 smk__padq(p, smk_vel7(smk_curve(smk_trim_pad[p], pk)));
                 fm1_in.pad_st[p] = 0x80;                    /* the new hit is held */
+                fm1_in.pad_peak[p] = (uint16_t)pk;          /* and its own margin */
                 fm1_in.pad_env[p] = 0xFFFFu;                /* the new hit's own first window */
                 fm1_in.pad_low[p] = 0;
                 return;
@@ -580,6 +584,8 @@ static void smk__pad(uint32_t p, uint32_t raw)
                 e = m;                                     /* follow the ring down */
             }
             fm1_in.pad_env[p] = (uint16_t)(e - (e >> SMK_PAD_EDECAY));
+            if (st == 0x81u && m < SMK_PAD_OFF)
+                fm1_in.pad_st[p] = 0;                       /* a quiet window: the ring is gone, ready */
         }
         if (st == 0x80u)
             fm1_in.pad_press[p] = (uint8_t)(raw <= 0x200u ? raw >> 4 : (raw - 0x200u) / 4u + 32u > 127u ? 127u
@@ -596,8 +602,6 @@ static void smk__pad(uint32_t p, uint32_t raw)
         } else {
             fm1_in.pad_low[p] = 0;
         }
-        if (st == 0x81u && fm1_in.pad_env[p] < SMK_PAD_OFF)
-            fm1_in.pad_st[p] = 0;                       /* the ring is gone: ready for a plain hit */
     }
 }
 
