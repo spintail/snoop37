@@ -141,9 +141,12 @@ static volatile struct {
     int16_t enc_cnt[FM1_NENC];   /* transitions, + = B leads */
     int16_t enc_steps[FM1_NENC];
     uint16_t pad_raw[SMK_NPAD], pad_base[SMK_NPAD], pad_peak[SMK_NPAD];
-    uint8_t pad_st[SMK_NPAD];    /* 0 idle, 1..SMK_PAD_PEAKN collecting the peak, 0x80 on */
+    uint8_t pad_st[SMK_NPAD];    /* 0 idle, 1..SMK_PAD_PEAKN collecting the peak, 0x80 on, 0x81 released, the mask on */
     uint8_t pad_low[SMK_NPAD];
     uint8_t pad_press[SMK_NPAD]; /* pressure 0..127 while on */
+    uint16_t pad_env[SMK_NPAD];  /* the mask: the hit's ring envelope above the baseline (0xFFFF: its first window) */
+    uint16_t pad_wmax[SMK_NPAD]; /* the window's largest sample above the baseline */
+    uint8_t pad_wcnt[SMK_NPAD];  /* samples in that window */
     uint16_t fad_acc[4];         /* faders: 0..1023 IIR */
     uint8_t fader[4];            /* 0..127 */
     uint16_t wheel[2], pedal, batt;   /* raw 0..1023 (mux C addresses 4, 5, 6, 7) */
@@ -467,6 +470,15 @@ static void fm1__frame(void)
 #define SMK_PAD_ON 24u            /* above the baseline: a hit starts */
 #define SMK_PAD_OFF 12u           /* below base + this: released */
 #define SMK_PAD_PEAKN 3u          /* samples (2.4 ms apart) for the peak */
+/* The mask after a hit. A piezo pad rings: a hard tap's lobes cross the release level again and again,
+ * so a release on two low samples followed by the next lobe was a second note (the double trigger).
+ * The ring's envelope is followed window by window (its largest sample; it only falls), and a pad is
+ * masked until it has fallen to SMK_PAD_OFF. A re-attack that clears the envelope by a quarter plus
+ * SMK_PAD_RETRIG is a fresh hit, played at once: the first hit's latency is untouched, and a quick
+ * second hit is not held off, while the ring itself never clears its own envelope. */
+#define SMK_PAD_WIN 10u           /* samples a window lasts (~24 ms) */
+#define SMK_PAD_RETRIG 48u         /* a re-attack clears the envelope by this, and a quarter of it */
+#define SMK_PAD_EDECAY 7u          /* the envelope between windows: ~0.8 % a sample */
 
 static void smk__padq(uint32_t pad, uint32_t vel)     /* a pad hit (vel) or release (0): its white key */
 {
@@ -538,19 +550,54 @@ static void smk__pad(uint32_t p, uint32_t raw)
         }
         fm1_in.pad_st[p] = 0x80;
         fm1_in.pad_low[p] = 0;
+        fm1_in.pad_env[p] = 0xFFFFu;                   /* its first window starts the envelope */
+        fm1_in.pad_wmax[p] = 0;
+        fm1_in.pad_wcnt[p] = 0;
         smk__padq(p, smk_vel7(smk_curve(smk_trim_pad[p], fm1_in.pad_peak[p])));
         return;
     }
-    fm1_in.pad_press[p] = (uint8_t)(raw <= 0x200u ? raw >> 4 : (raw - 0x200u) / 4u + 32u > 127u ? 127u
-                                                                      : (raw - 0x200u) / 4u + 32u);
-    if (raw < base + SMK_PAD_OFF) {
-        if (++fm1_in.pad_low[p] >= 2u) {
-            fm1_in.pad_st[p] = 0;
-            fm1_in.pad_press[p] = 0;
-            smk__padq(p, 0);
+    {   /* on (0x80) or let go with the mask still on (0x81) */
+        uint32_t v = raw > base ? raw - base : 0u, m, e;
+        if (v > fm1_in.pad_wmax[p])
+            fm1_in.pad_wmax[p] = (uint16_t)v;
+        if (++fm1_in.pad_wcnt[p] >= SMK_PAD_WIN) {
+            m = fm1_in.pad_wmax[p];
+            e = fm1_in.pad_env[p];
+            fm1_in.pad_wcnt[p] = 0;
+            fm1_in.pad_wmax[p] = 0;
+            if (e == 0xFFFFu) {                             /* the hit's first window: the envelope's start */
+                e = m;
+            } else if (m > e + e / 4u + SMK_PAD_RETRIG) {   /* fresh energy, not the ring: a new hit */
+                uint32_t pk = m + base > 1023u ? 1023u : m + base;
+                if (st == 0x80u)
+                    smk__padq(p, 0);
+                smk__padq(p, smk_vel7(smk_curve(smk_trim_pad[p], pk)));
+                fm1_in.pad_st[p] = 0x80;                    /* the new hit is held */
+                fm1_in.pad_env[p] = 0xFFFFu;                /* the new hit's own first window */
+                fm1_in.pad_low[p] = 0;
+                return;
+            } else if (m < e) {
+                e = m;                                     /* follow the ring down */
+            }
+            fm1_in.pad_env[p] = (uint16_t)(e - (e >> SMK_PAD_EDECAY));
         }
-    } else {
-        fm1_in.pad_low[p] = 0;
+        if (st == 0x80u)
+            fm1_in.pad_press[p] = (uint8_t)(raw <= 0x200u ? raw >> 4 : (raw - 0x200u) / 4u + 32u > 127u ? 127u
+                                                                             : (raw - 0x200u) / 4u + 32u);
+        if (raw < base + SMK_PAD_OFF) {
+            if (++fm1_in.pad_low[p] >= 2u) {
+                fm1_in.pad_low[p] = 0;
+                if (st == 0x80u) {
+                    fm1_in.pad_st[p] = 0x81;
+                    fm1_in.pad_press[p] = 0;
+                    smk__padq(p, 0);                   /* the note ends now; the mask outlasts the ring */
+                }
+            }
+        } else {
+            fm1_in.pad_low[p] = 0;
+        }
+        if (st == 0x81u && fm1_in.pad_env[p] < SMK_PAD_OFF)
+            fm1_in.pad_st[p] = 0;                       /* the ring is gone: ready for a plain hit */
     }
 }
 
