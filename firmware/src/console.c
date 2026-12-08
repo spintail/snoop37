@@ -279,8 +279,6 @@ static void con_smk(void)                               /* the SMK-37 Pro inputs
     for (i = 0; i < SMK_NPAD; i++) { con_dec(fm1_in.pad_base[i]); con_putc(' '); }
     con_puts("\r\npad st ");
     for (i = 0; i < SMK_NPAD; i++) { con_dec(fm1_in.pad_st[i]); con_putc(' '); }
-    con_puts("\r\npad trim0 ");
-    for (i = 0; i < SMK_NPAD; i++) { con_dec(smk_trim_pad[i][0]); con_putc(' '); }
     con_puts("\r\nfader raw ");
     for (i = 0; i < 4u; i++) { con_dec(fm1_in.fad_raw[i]); con_putc(' '); }
     con_puts("\r\nfader ");
