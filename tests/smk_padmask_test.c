@@ -123,6 +123,10 @@ int main(void)
         runh(10, 150, spam, 5, 300, 180);
         check(presses == 5, "two fingers on one held pad, 25 ms apart: every hit plays");
     }
+    reset();                                           /* a squeeze, not a tap: the level climbs slowly */
+    for (i = 0; i < 200; i++)
+        sample(100 + i * 6, i);
+    check(presses == 1, "pressure squeezed on gradually: one hit, no repeats");
 
     /* light taps: the small ring must not come back as more hits */
     run(one, 1, 60, 200);

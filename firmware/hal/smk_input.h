@@ -147,6 +147,7 @@ static volatile struct {
     uint16_t pad_env[SMK_NPAD];  /* the mask: the hit's ring envelope above the baseline (0xFFFF: its first window) */
     uint16_t pad_wmax[SMK_NPAD]; /* the window's largest sample above the baseline */
     uint8_t pad_wcnt[SMK_NPAD];  /* samples in that window */
+    uint16_t pad_last[SMK_NPAD]; /* the sample before, held: a tap is a sharp rise, a squeeze is not */
     uint16_t fad_acc[4];         /* faders: 0..1023 IIR */
     uint8_t fader[4];            /* 0..127 */
     uint16_t wheel[2], pedal, batt;   /* raw 0..1023 (mux C addresses 4, 5, 6, 7) */
@@ -473,13 +474,14 @@ static void fm1__frame(void)
 /* The mask after a hit. A piezo pad rings: a hard tap's lobes cross the release level again and again,
  * so a release on two low samples followed by the next lobe was a second note (the double trigger).
  * The level (the ring, or the fingers on the pad) is followed window by window (its largest sample),
- * and a pad is masked until a whole window is quiet. A window that clears that level by an eighth
- * (held: two fingers spamming one pad) or three eighths (let go: the ring) plus SMK_PAD_RETRIG is a
- * fresh hit, played at once; a steady level never clears its own envelope. The first hit's latency is
- * untouched. */
+ * and a pad is masked until a whole window is quiet. Held, only a sharp rise over the level is another
+ * hit (a tap, not a squeeze); let go, a window that clears the ring by three eighths is. A steady level
+ * never clears its own envelope. The first hit's latency is untouched. */
 #define SMK_PAD_WIN 10u           /* samples a window lasts (~24 ms) */
-#define SMK_PAD_RETRIG 8u          /* a re-attack clears the envelope by this, and a quarter of it */
+#define SMK_PAD_RETRIG 8u          /* a re-attack clears the level by this, and a share of it */
 #define SMK_PAD_EDECAY 7u          /* the envelope between windows: ~0.8 % a sample */
+#define SMK_PAD_JUMP 32u           /* a held pad: a tap raises the signal this much in one sample; a squeeze
+                                   * raises it a little at a time, however far it goes */
 
 static void smk__padq(uint32_t pad, uint32_t vel)     /* a pad hit (vel) or release (0): its white key */
 {
@@ -527,6 +529,16 @@ static void smk__padq(uint32_t pad, uint32_t vel)     /* a pad hit (vel) or rele
     fm1_in.notes = fm1_in.knotes | fm1_in.pnotes;
 }
 
+static void smk__padhit(uint32_t p, uint32_t pk)     /* a hit over the mask: end the held note, start this one */
+{
+    if (fm1_in.pad_st[p] == 0x80u)
+        smk__padq(p, 0);
+    fm1_in.pad_st[p] = 0x80;
+    fm1_in.pad_env[p] = 0xFFFFu;                        /* its own first window */
+    fm1_in.pad_low[p] = 0;
+    smk__padq(p, smk_vel7(smk_curve(smk_trim_pad[p], pk)));
+}
+
 static void smk__pad(uint32_t p, uint32_t raw)
 {
     uint32_t base = fm1_in.pad_base[p], st = fm1_in.pad_st[p];
@@ -558,7 +570,16 @@ static void smk__pad(uint32_t p, uint32_t raw)
         return;
     }
     {   /* on (0x80) or let go with the mask still on (0x81) */
-        uint32_t v = raw > base ? raw - base : 0u, m, e;
+        uint32_t v = raw > base ? raw - base : 0u, m, e, j;
+        if (st == 0x80u) {                                  /* held: a tap is a sharp rise, a squeeze is not */
+            j = v > fm1_in.pad_last[p] ? v - fm1_in.pad_last[p] : 0u;
+            fm1_in.pad_last[p] = (uint16_t)v;
+            if (j >= SMK_PAD_JUMP &&
+                v > (uint32_t)fm1_in.pad_env[p] + fm1_in.pad_env[p] / 4u + SMK_PAD_RETRIG) {
+                smk__padhit(p, v + base > 1023u ? 1023u : v + base);
+                return;
+            }
+        }
         if (v > fm1_in.pad_wmax[p])
             fm1_in.pad_wmax[p] = (uint16_t)v;
         if (++fm1_in.pad_wcnt[p] >= SMK_PAD_WIN) {
@@ -566,21 +587,14 @@ static void smk__pad(uint32_t p, uint32_t raw)
             e = fm1_in.pad_env[p];
             fm1_in.pad_wcnt[p] = 0;
             fm1_in.pad_wmax[p] = 0;
-            if (e == 0xFFFFu) {                             /* the hit's first window: the envelope's start */
+            if (e == 0xFFFFu) {                             /* the hit's first window: the level's start */
                 e = m;
-            } else if (m > e + (st == 0x80u ? e / 8u : e * 3u / 8u) + SMK_PAD_RETRIG) {
-                /* fresh energy over the level: a new hit. Held, the margin is tighter (two fingers
-                 * spamming one pad); let go, it is wider for the ring. A steady level never passes */
-                uint32_t pk = m + base > 1023u ? 1023u : m + base;
-                if (st == 0x80u)
-                    smk__padq(p, 0);                       /* end the held note first */
-                smk__padq(p, smk_vel7(smk_curve(smk_trim_pad[p], pk)));
-                fm1_in.pad_st[p] = 0x80;                    /* the new hit is held */
-                fm1_in.pad_env[p] = 0xFFFFu;                /* the new hit's own first window */
-                fm1_in.pad_low[p] = 0;
+            } else if (st == 0x81u && m > e + e * 3u / 8u + SMK_PAD_RETRIG) {
+                /* let go, and fresh energy over the ring: a new hit */
+                smk__padhit(p, m + base > 1023u ? 1023u : m + base);
                 return;
             } else {
-                e = m;                                     /* the level now: the ring or the fingers */
+                e = m;                                     /* the level now: the ring, or the fingers */
             }
             fm1_in.pad_env[p] = (uint16_t)(e - (e >> SMK_PAD_EDECAY));
             if (st == 0x81u && m < SMK_PAD_OFF)
