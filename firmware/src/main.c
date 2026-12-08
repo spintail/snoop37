@@ -322,7 +322,7 @@ UI_SMALL static void fm1_main(void)
     felucca_dbg.prev_rst = fm1_boot.p3_rst;
     fm1_input_init();
 #if BOARD_SMK37
-    fm1_irq_attach(FM1_IRQ_SARADC, isr_saradc, 5u);   /* the pad pairs, under the tick and the audio */
+    fm1_irq_attach(FM1_IRQ_SARADC, isr_saradc, 4u);   /* the pad chain: the timer's priority, so they never nest */
 #endif
     fm1_adc_init();
 #if BOARD_SMK37 && FELUCCA_FLASH

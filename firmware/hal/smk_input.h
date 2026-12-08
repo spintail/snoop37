@@ -21,11 +21,11 @@
  * latched one tick ago, latches the word shifted during the last tick and starts the next SPI2 DMA
  * (4 bytes, ~3 us). The order is the stock ISR's, so the matrix codes (col << 4 | row) of the spec
  * apply unchanged. A frame = 16 ticks = 1.6 ms: keys, buttons, encoders and LEDs are processed once
- * per frame. Analog: twelve ticks a cycle, one ADC conversion each, chained by the SARADC interrupt:
- * eight are a mux address with its A pad then its B pad (the ADC IRQ starts B), four are mux C
- * inputs (faders, wheels, pedal, battery, cycled: each every 2.4 ms, as before). Every pad is read
- * every 1.2 ms (was 2.4 ms), and the battery's first reading is followed by another, the one kept
- * (SMK_SLOT_BATT).
+ * per frame. Analog is independent of the tick: the SARADC interrupt chains every conversion, moving
+ * the 4051 address through the same 595 word (the key column and LEDs stay put). 24 inputs - 8
+ * addresses x {A pad, B pad, mux C input} - once a cycle, about 1 ms at the stock ADC timing, plus a
+ * second battery reading every 8th cycle. The timer and the ADC IRQ share a priority, so neither
+ * preempts the other mid-shift. The chain starts on the first tick after the IRQ is attached.
  *
  * Key velocity: the stock two-contact algorithm (T = 10 + frames between contact 1 and contact 2, in the
  * stock's 0.1 ms frames, from the 24 MHz time base here) and its 5-point curves (trimdata at flash 0xC1000,
@@ -144,18 +144,13 @@ static volatile struct {
     int16_t enc_cnt[FM1_NENC];   /* transitions, + = B leads */
     int16_t enc_steps[FM1_NENC];
     uint16_t pad_raw[SMK_NPAD], pad_base[SMK_NPAD], pad_peak[SMK_NPAD];
-    uint8_t pad_st[SMK_NPAD];    /* 0 idle, 1..SMK_PAD_PEAKN collecting the peak, 0x80 on, 0x81 released, the mask on */
-    uint8_t pad_low[SMK_NPAD];
-    uint8_t pad_press[SMK_NPAD]; /* pressure 0..127 while on */
-    uint16_t pad_env[SMK_NPAD];  /* the mask: the hit's ring envelope above the baseline (0xFFFF: its first window) */
-    uint16_t pad_wmax[SMK_NPAD]; /* the window's largest sample above the baseline */
-    uint8_t pad_wcnt[SMK_NPAD];  /* samples in that window */
-    uint16_t pad_last[SMK_NPAD]; /* the sample before, held: a tap is a sharp rise, a squeeze is not */
-    uint8_t pad_jump[SMK_NPAD];  /* a sharp rise since the window began */
-    uint16_t pad_h[SMK_NPAD][4]; /* the four samples before: a tap's rise over them, a squeeze's is small */
-    uint8_t pad_hidx[SMK_NPAD];  /* the oldest of them */
-    uint16_t pad_cand[SMK_NPAD]; /* a sharp rise not yet played: a hit once it falls back, a squeeze never */
-    uint8_t pad_ccnt[SMK_NPAD];  /* samples since it last rose */
+    uint8_t pad_st[SMK_NPAD];    /* 0 idle, 1..SMK_PAD_PEAKN collecting the peak, 0x80 held */
+    uint8_t pad_low[SMK_NPAD];   /* quiet samples, for release and the re-arm */
+    uint8_t pad_press[SMK_NPAD]; /* pressure 0..127 while held */
+    uint16_t pad_held[SMK_NPAD]; /* the held level, slowly followed: a tap steps over it, a squeeze does not */
+    uint8_t pad_blk[SMK_NPAD];   /* samples of blanking after a hit: the ring is not a new note */
+    uint16_t pad_h[SMK_NPAD][4]; /* four samples before: a tap is a step, a squeeze a ramp, noise cancels */
+    uint8_t pad_hidx[SMK_NPAD];
     uint16_t fad_acc[4];         /* faders: 0..1023 IIR */
     uint8_t fader[4];            /* 0..127 */
     uint16_t wheel[2], pedal, batt;   /* raw 0..1023 (mux C addresses 4, 5, 6, 7) */
@@ -177,11 +172,10 @@ static volatile uint8_t smk_extq_w, smk_extq_r;
 static uint8_t fm1_led[SMK_NLED];     /* 1 = lit (button LED i = button i) */
 static volatile uint32_t smk_ledw[2]; /* per LED group: 0xFFFF0000 | low half (LED lines active low) */
 static volatile uint32_t smk_muxw = 0xFFFFFFC7u;  /* AND masks over the whole 32-bit word: only the low half */
-static uint8_t smk_col, smk_grp;     /* the key column, the LED group */
-static uint32_t smk_scan;            /* the analog scan's tick (nine a cycle) */
-static uint8_t smk_adc_slot = 0xFF;  /* converting: 0..23, 24 the battery again; 0xFF free */
-static uint8_t smk_adc_pair;         /* its second conversion follows (A -> B, the battery again) */
-static uint8_t smk_adc_gen;          /* the tick it started in: no pair across a tick */
+static uint8_t smk_col, smk_grp;     /* the column the timer is shifting, the LED group */
+static uint8_t smk_col_latched;      /* the column on the 595 outputs now */
+static uint8_t smk_adc_slot = 0xFF;  /* 0..23, 24 the battery again; 0xFF: the chain has not started */
+static uint32_t smk_adc_cyc;         /* cycles since boot: the battery's second read every 8th */
 
 /* ------------------------------------------------------------------ pins --- */
 static void smk__pin_in_pu(uint32_t port, uint32_t m)
@@ -240,15 +234,6 @@ FM1_INLINE void smk__latch(void)
     FM1_PR(FM1_PA, FM1_OUT) |= 1u << 1;
     FM1_PR(FM1_PA, FM1_OUT) &= ~(1u << 1);
 }
-
-/* analog slot s (0..23): mux address s / 3, channel {A, B, C}[s % 3]. Slot 24 (SMK_SLOT_BATT) is the battery
- * (mux C address 7) read again: slot 23 converts it straight after a pad on mux B (ch8): the ADC's sample
- * capacitor comes from that idle pad's low voltage and the battery divider (high impedance) may not charge it
- * in the short sample time, so the reading may come out low (reported: "always 1 bar"). The stock firmware reads
- * the battery only after another mux C conversion, and so does the pair here: slot 23's stays as batt1st
- * (debug: the two apart = this effect), slot 24's is the battery's (fm1_in.batt). */
-#define SMK_SLOT_BATT 24u
-FM1_INLINE uint32_t smk__slot_addr(uint32_t s) { return s >= SMK_SLOT_BATT ? 7u : s / 3u; }
 
 /* -------------------------------------------------------------- velocity --- */
 static uint32_t smk_curve(const uint16_t *t, uint32_t x)   /* stock curve: 5 points -> 1..1023 */
@@ -327,8 +312,9 @@ static void fm1_input_init(void)
     for (i = 0; i < SMK_NPAD; i++)
         fm1_in.pad_base[i] = 100u;                               /* (stock init) */
     smk_col = 0;
-    smk_scan = 0;
-    smk_adc_slot = 0xFFu;
+    smk_col_latched = 0;
+    smk_adc_slot = 0xFFu;                                       /* the first tick starts the chain */
+    smk_adc_cyc = 0;
     SMK_ADC_CON = 0x40u;                                        /* no stale done bit at the IRQ's attach */
     SMK_ADC_CON = 0;
     smk__shift(0);                                               /* the first word: latched on the first tick */
@@ -478,21 +464,17 @@ static void fm1__frame(void)
 }
 
 /* ---------------------------------------------------------------- analog --- */
+/* The pad detector, the M-VAVE scheme (as in the SMC-PAD): a threshold above the baseline starts a
+ * short peak window, the peak gives the velocity, a lower threshold ends the note. Nothing masks the
+ * ring window by window. A pad still held can be hit again: its level is followed slowly, and only a
+ * step over that level (a tap, not a squeeze) starts the next note. */
 #define SMK_PAD_ON 24u            /* above the baseline: a hit starts */
 #define SMK_PAD_OFF 12u           /* below base + this: released */
-#define SMK_PAD_PEAKN 3u          /* samples (1.2 ms apart) for the peak */
-/* The mask after a hit. A piezo pad rings: a hard tap's lobes cross the release level again and again,
- * so a release on two low samples followed by the next lobe was a second note (the double trigger).
- * The level (the ring, or the fingers on the pad) is followed window by window (its largest sample),
- * and a pad is masked until a whole window is quiet. Held, only a sharp rise over the level is another
- * hit (a tap, not a squeeze); let go, a window that clears the ring by three eighths is. A steady level
- * never clears its own envelope. The first hit's latency is untouched. */
-#define SMK_PAD_WIN 10u           /* samples a window lasts (~12 ms) */
-#define SMK_PAD_RETRIG 8u          /* a re-attack clears the level by this, and a share of it */
-#define SMK_PAD_EDECAY 7u          /* the envelope between windows: ~0.8 % a sample */
-#define SMK_PAD_JUMP 48u           /* a held pad: a tap raises the signal this much in four samples; a
-                                   * squeeze raises it a little at a time, however far it goes */
-#define SMK_PAD_CFALL 6u           /* a candidate that stays up this long is a squeeze, dropped */
+#define SMK_PAD_PEAKN 3u          /* samples for the peak; the chain reads a pad in about 1 ms */
+#define SMK_PAD_RETRIG 32u        /* a step over a held level (plus an eighth of it) is a new hit */
+#define SMK_PAD_JUMP 56u          /* a held tap steps this much over the last four samples */
+#define SMK_PAD_REL 4u            /* quiet samples before the re-arm, so the ring cannot double */
+#define SMK_PAD_BLANK 16u         /* samples after a hit with no release / retrigger: the ring's lobes */
 
 static void smk__padq(uint32_t pad, uint32_t vel)     /* a pad hit (vel) or release (0): its white key */
 {
@@ -540,20 +522,12 @@ static void smk__padq(uint32_t pad, uint32_t vel)     /* a pad hit (vel) or rele
     fm1_in.notes = fm1_in.knotes | fm1_in.pnotes;
 }
 
-static void smk__padhit(uint32_t p, uint32_t pk)     /* a hit over the mask: end the held note, start this one */
-{
-    if (fm1_in.pad_st[p] == 0x80u)
-        smk__padq(p, 0);
-    fm1_in.pad_st[p] = 0x80;
-    fm1_in.pad_cand[p] = 0;                             /* the rise is played now */
-    fm1_in.pad_env[p] = 0xFFFFu;                        /* its own first window */
-    fm1_in.pad_low[p] = 0;
-    smk__padq(p, smk_vel7(smk_curve(smk_trim_pad[p], pk)));
-}
-
 static void smk__pad(uint32_t p, uint32_t raw)
 {
     uint32_t base = fm1_in.pad_base[p], st = fm1_in.pad_st[p];
+    int32_t v = (int32_t)raw - (int32_t)base, d;
+    if (v < 0)
+        v = 0;
     fm1_in.pad_raw[p] = (uint16_t)raw;
     if (st == 0u) {
         if (raw > base + SMK_PAD_ON) {
@@ -575,76 +549,56 @@ static void smk__pad(uint32_t p, uint32_t raw)
         }
         fm1_in.pad_st[p] = 0x80;
         fm1_in.pad_low[p] = 0;
-        fm1_in.pad_env[p] = 0xFFFFu;                   /* its first window starts the envelope */
-        fm1_in.pad_wmax[p] = 0;
-        fm1_in.pad_wcnt[p] = 0;
+        fm1_in.pad_held[p] = (uint16_t)(fm1_in.pad_peak[p] > base ? fm1_in.pad_peak[p] - base : 0u);
+        fm1_in.pad_blk[p] = SMK_PAD_BLANK;                  /* the ring first */
         smk__padq(p, smk_vel7(smk_curve(smk_trim_pad[p], fm1_in.pad_peak[p])));
         return;
     }
-    {   /* on (0x80) or let go with the mask still on (0x81) */
-        uint32_t v = raw > base ? raw - base : 0u, m, e, j, o = fm1_in.pad_h[p][fm1_in.pad_hidx[p]];
-        fm1_in.pad_h[p][fm1_in.pad_hidx[p]] = (uint16_t)v;
-        fm1_in.pad_hidx[p] = (uint8_t)((fm1_in.pad_hidx[p] + 1u) & 3u);
-        j = v > o ? v - o : 0u;                             /* the rise over four samples: noise and a
-                                                            * squeeze stay small, a tap is a step */
-        if (j >= SMK_PAD_JUMP)
-            fm1_in.pad_jump[p] = 1;                         /* a tap, not a squeeze, in this window */
-        if (st == 0x80u && fm1_in.pad_cand[p]) {            /* a sharp rise, seen before it is a hit */
-            uint32_t c = fm1_in.pad_cand[p];
-            if (v > c) {                                   /* still rising: a squeeze looks like this */
-                fm1_in.pad_cand[p] = (uint16_t)v;
-                fm1_in.pad_ccnt[p] = 0;
-            } else if (v + v < c) {                         /* fallen to half: a tap, play it */
-                fm1_in.pad_cand[p] = 0;
-                if (st == 0x80u)
-                    smk__padhit(p, c + base > 1023u ? 1023u : c + base);
-            } else if (++fm1_in.pad_ccnt[p] >= SMK_PAD_CFALL) {
-                fm1_in.pad_cand[p] = 0;                     /* stayed up: a squeeze */
-            }
-        }
-        if (st == 0x80u && !fm1_in.pad_cand[p] && j >= SMK_PAD_JUMP &&
-            v > (uint32_t)fm1_in.pad_env[p] + fm1_in.pad_env[p] / 4u + SMK_PAD_RETRIG) {
-            fm1_in.pad_cand[p] = (uint16_t)v;               /* held: a sharp rise over the level */
-            fm1_in.pad_ccnt[p] = 0;
-        }
-        if (v > fm1_in.pad_wmax[p])
-            fm1_in.pad_wmax[p] = (uint16_t)v;
-        if (++fm1_in.pad_wcnt[p] >= SMK_PAD_WIN) {
-            m = fm1_in.pad_wmax[p];
-            e = fm1_in.pad_env[p];
-            fm1_in.pad_wcnt[p] = 0;
-            fm1_in.pad_wmax[p] = 0;
-            if (e == 0xFFFFu) {                             /* the hit's first window: the level's start */
-                e = m;
-            } else if (st == 0x81u && fm1_in.pad_jump[p] && m > e + e * 3u / 8u + SMK_PAD_RETRIG) {
-                /* let go, and fresh energy over the ring, sharp: a new hit */
-                fm1_in.pad_jump[p] = 0;
-                smk__padhit(p, m + base > 1023u ? 1023u : m + base);
-                return;
-            } else {
-                e = m;                                     /* the level now: the ring, or the fingers */
-            }
-            fm1_in.pad_jump[p] = 0;
-            fm1_in.pad_env[p] = (uint16_t)(e - (e >> SMK_PAD_EDECAY));
-            if (st == 0x81u && m < SMK_PAD_OFF)
-                fm1_in.pad_st[p] = 0;                       /* a quiet window: the ring is gone, ready */
-        }
-        if (st == 0x80u)
-            fm1_in.pad_press[p] = (uint8_t)(raw <= 0x200u ? raw >> 4 : (raw - 0x200u) / 4u + 32u > 127u ? 127u
-                                                                             : (raw - 0x200u) / 4u + 32u);
-        if (raw < base + SMK_PAD_OFF) {
-            if (++fm1_in.pad_low[p] >= 2u) {
-                fm1_in.pad_low[p] = 0;
-                if (st == 0x80u) {
-                    fm1_in.pad_st[p] = 0x81;
-                    fm1_in.pad_press[p] = 0;
-                    smk__padq(p, 0);                   /* the note ends now; the mask outlasts the ring */
-                }
-            }
-        } else {
+    d = v - (int32_t)fm1_in.pad_held[p];                    /* a tap steps, a squeeze climbs */
+    if (fm1_in.pad_blk[p]) {                                /* the ring, not another note */
+        fm1_in.pad_blk[p]--;
+    } else {
+        uint32_t h = fm1_in.pad_h[p][0] + fm1_in.pad_h[p][1] + fm1_in.pad_h[p][2] + fm1_in.pad_h[p][3];
+        h /= 4u;
+        if (v > (int32_t)h && v - (int32_t)h >= SMK_PAD_JUMP &&
+            v > (int32_t)fm1_in.pad_held[p] + (int32_t)fm1_in.pad_held[p] / 8u + SMK_PAD_RETRIG) {
+            smk__padq(p, 0);                                /* the held note ends */
+            fm1_in.pad_st[p] = 1;                           /* and this tap gets a fresh peak window */
+            fm1_in.pad_peak[p] = (uint16_t)raw;
             fm1_in.pad_low[p] = 0;
+            return;
         }
     }
+    fm1_in.pad_held[p] = (uint16_t)((int32_t)fm1_in.pad_held[p] + (d > 0 ? d / 8 : d / 16));
+    fm1_in.pad_h[p][fm1_in.pad_hidx[p]] = (uint16_t)v;
+    fm1_in.pad_hidx[p] = (uint8_t)((fm1_in.pad_hidx[p] + 1u) & 3u);
+    fm1_in.pad_press[p] = (uint8_t)(raw <= 0x200u ? raw >> 4 : (raw - 0x200u) / 4u + 32u > 127u ? 127u
+                                                                         : (raw - 0x200u) / 4u + 32u);
+    if (!fm1_in.pad_blk[p] && raw < base + SMK_PAD_OFF) {
+        if (++fm1_in.pad_low[p] >= SMK_PAD_REL) {
+            fm1_in.pad_st[p] = 0;
+            fm1_in.pad_press[p] = 0;
+            smk__padq(p, 0);
+        }
+    } else {
+        fm1_in.pad_low[p] = 0;
+    }
+}
+
+/* analog slot s (0..23): mux address s / 3, channel {A, B, C}[s % 3]. Slot 24 (SMK_SLOT_BATT) is the battery
+ * (mux C address 7) read again: slot 23 converts it straight after a pad on mux B (ch8), the ADC's sample
+ * capacitor comes from that idle pad's low voltage and the battery divider (high impedance) may not charge
+ * it in the short sample time, so the reading may come out low (reported: "always 1 bar"). Slot 24's is
+ * the battery's reading (fm1_in.batt); slot 23's stays as batt1st (debug). */
+#define SMK_SLOT_BATT 24u
+FM1_INLINE uint32_t smk__slot_addr(uint32_t s) { return s >= SMK_SLOT_BATT ? 7u : s / 3u; }
+FM1_INLINE uint32_t smk__slot_next(uint32_t s, uint32_t cyc)   /* the slot after s, in cycle cyc */
+{
+    return s == SMK_SLOT_BATT - 1u && !(cyc & 7u) ? SMK_SLOT_BATT : s >= SMK_SLOT_BATT - 1u ? 0u : s + 1u;
+}
+FM1_INLINE uint32_t smk__slot_ch(uint32_t s)                    /* the ADC channel for that slot */
+{
+    return s >= SMK_SLOT_BATT || s % 3u == 2u ? SMK_ADC_MUXC : s % 3u == 0u ? SMK_ADC_PADA : SMK_ADC_PADB;
 }
 
 static void smk__analog(uint32_t slot, uint32_t raw)
@@ -692,74 +646,68 @@ FM1_INLINE void smk__adc_start(uint32_t ch)
     SMK_ADC_CON |= 0x40u;
 }
 
-/* ------------------------------------------ analog: the tick and the SARADC IRQ --- */
-/* Twelve ticks a cycle: eight mux addresses (the A pad, then its B pad chained from the
- * interrupt) and four mux C inputs (faders, wheels, pedal, battery, cycled: each every
- * 2.4 ms, its old rate). Each pad every 1.2 ms. The battery's first reading is followed by
- * another on the same channel, the one kept (SMK_SLOT_BATT: the sample capacitor came from
- * a pad on another channel). */
-#define SMK_SCAN_TICKS 12u
+/* ------------------------------------------ analog: the SARADC chain --- */
+/* The SARADC interrupt owns the mux address. Each conversion's done IRQ stores the result, advances
+ * the slot, writes the new address into the 595 word (the key column and the LEDs stay as they are),
+ * shifts and latches it, and starts the next conversion. 24 slots: 8 addresses x {A pad, B pad, mux C
+ * input}, plus a second battery reading every 8th cycle (the first comes straight after mux B and can
+ * read low). Every pad and every C input once per cycle, about 1 ms at the stock ADC timing. */
 
-static uint32_t smk__scan_slot(uint32_t scan)   /* the slot this tick converts */
+static void smk__adc_go(uint32_t s)
 {
-    uint32_t t = scan % SMK_SCAN_TICKS;
-    return t < 8u ? t * 3u : (((scan / SMK_SCAN_TICKS) * 4u + t - 8u) & 7u) * 3u + 2u;
+    smk_adc_slot = (uint8_t)s;
+    smk__adc_start(smk__slot_ch(s));
 }
 
-static void smk__adc_go(uint32_t slot)          /* start it; its pair follows in the IRQ */
-{
-    smk_adc_slot = (uint8_t)slot;
-    smk_adc_gen = (uint8_t)smk_scan;            /* the tick: the pair must stay in it (the address) */
-    smk_adc_pair = (uint8_t)(slot % 3u == 0u || slot == SMK_SLOT_BATT - 1u);
-    smk__adc_start(slot % 3u == 0u ? SMK_ADC_PADA : slot % 3u == 1u ? SMK_ADC_PADB : SMK_ADC_MUXC);
-}
-
-/* the SARADC interrupt (main.c fm1_saradc_irq, hal/fm1_isr.S isr_saradc): the result, then the
- * pair (the B pad of the same address, the battery again) while the tick has not moved on */
+/* the SARADC interrupt (main.c fm1_saradc_irq, hal/fm1_isr.S isr_saradc) */
 static void smk__adc_irq(void)
 {
     uint32_t s = smk_adc_slot;
-    if (s == 0xFFu) {                                /* no conversion of ours: a stale request, drop it */
+    if (s == 0xFFu) {                                       /* a stale request before the chain started */
         SMK_ADC_CON = 0x40u;
         SMK_ADC_CON = 0;
         return;
     }
-    if (!(SMK_ADC_CON & 0x80u)) {
+    if (!(SMK_ADC_CON & 0x80u)) {                           /* a conversion lost to a late tick: retry */
         fm1_in.adc_miss++;
+        SMK_ADC_CON = 0x40u;
+        SMK_ADC_CON = 0;
+        smk__adc_start(smk__slot_ch(s));
         return;
     }
     fm1_in.adc_ok++;
     smk__analog(s, SMK_ADC_RES & 0x3FFu);
     SMK_ADC_CON = 0x40u;
     SMK_ADC_CON = 0;
-    if (smk_adc_pair && (uint8_t)smk_scan == smk_adc_gen) {
-        smk_adc_pair = 0;
-        s = s == SMK_SLOT_BATT - 1u ? SMK_SLOT_BATT : s + 1u;
-        smk_adc_slot = (uint8_t)s;
-        smk__adc_start(s == SMK_SLOT_BATT ? SMK_ADC_MUXC : SMK_ADC_PADB);
-    } else {
-        smk_adc_pair = 0;
-        smk_adc_slot = 0xFFu;
-    }
+    s = smk__slot_next(s, smk_adc_cyc);
+    if (s == 0u)
+        smk_adc_cyc++;
+    smk_adc_slot = (uint8_t)s;
+    smk_muxw = 0xFFFFFFC7u | smk__slot_addr(s) << 3;        /* the new address, without touching column or LEDs */
+    smk__shift(smk_col_latched);                            /* ... into the 595's shift register ... */
+    smk__latch();                                           /* ... and out: the mux now selects the next input */
+    smk__adc_start(smk__slot_ch(s));
 }
 
 /* ------------------------------------------------------------------- tick --- */
-/* one column per call, from the 10 kHz timer ISR (the stock ISR's order, see top) */
+/* one column per call, from the 10 kHz timer ISR (the stock ISR's order, see top).
+ * The analog chain runs on its own; this tick only carries the key matrix and LEDs. */
 static void fm1_input_tick(void)
 {
-    uint32_t col = smk_col, next, slot = smk__scan_slot(smk_scan);
-    fm1_in.raw[col] = (uint8_t)smk__rows();
+    uint32_t col = smk_col, next;
+    fm1_in.raw[col] = (uint8_t)smk__rows();                  /* the column latched last tick */
     if (col == 0u)                                           /* a new frame: its LED group */
         smk__common(smk_grp);
     smk__latch();                                            /* the word shifted last tick */
+    smk_col_latched = (uint8_t)col;                          /* the 595 now drives this column */
     next = (col + 1u) & 15u;
     smk_col = (uint8_t)next;
-    smk_scan++;
-    if (smk_adc_slot == 0xFFu)                                /* the ADC is free: this tick's slot */
-        smk__adc_go(slot);                                   /* (its address was latched now; the
-                                                              * generation is the tick after this) */
-    /* the mux address for the slot after this one goes out with the next word */
-    smk_muxw = 0xFFFFFFC7u | smk__slot_addr(smk__scan_slot(smk_scan)) << 3;
+    if (smk_adc_slot == 0xFFu) {                            /* the first tick after the IRQ attach */
+        smk_muxw = 0xFFFFFFC7u;                             /* address 0 */
+        smk__shift(col);
+        smk__latch();
+        smk__adc_go(0);
+    }
     if (next == 0u)
         fm1__frame();                                        /* (before the shift: column 0 carries the new LED group) */
     smk__shift(next);

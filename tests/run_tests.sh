@@ -124,15 +124,16 @@ pedal_wired() {
 }
 run "SMK-37 PEDAL jack: the keys' sustain (CC 64 in the synth, CC 64 out), after the keys, MIDI pedal and foot apart" pedal_wired
 $CC -O2 -w -Ifirmware/hal -o "$OUT/smk_scan_test" tests/smk_scan_test.c
-run "SMK-37 analog scan: every input once a cycle, the battery read again after a mux C conversion" "$OUT/smk_scan_test"
+run "SMK-37 analog chain: the SARADC IRQ walks all 24 inputs, the battery again every 8th cycle" "$OUT/smk_scan_test"
 $CC -O2 -w -Ifirmware/hal -o "$OUT/smk_padmask_test" tests/smk_padmask_test.c
-run "SMK-37 pads' mask: one hard tap one hit (its ring never doubles), quick hits after it still play" "$OUT/smk_padmask_test"
-# the A -> B pair's generation is the tick's count *after* it: smk_scan++ before smk__adc_go, or the B
-# pad (the bottom row) and the battery's second reading are dropped in the A conversion's IRQ
-pair_gen() {
-    sed -n '/^static void fm1_input_tick/,/^}/p' firmware/hal/smk_input.h | grep -A2 'smk_scan++' | grep -q 'smk__adc_go' && echo checked
+run "SMK-37 pads: one hit per tap, release and quick hits after it, no repeat while held" "$OUT/smk_padmask_test"
+# the ADC IRQ owns the mux address: the timer never writes smk_muxw, and the ADC ISR shifts and latches it
+adc_owns_mux() {
+    sed -n '/^static void fm1_input_tick/,/^}/p' firmware/hal/smk_input.h | grep -q 'smk__shift(next)' &&
+    sed -n '/^static void smk__adc_irq/,/^}/p' firmware/hal/smk_input.h | grep -q 'smk_muxw =' &&
+    sed -n '/^static void smk__adc_irq/,/^}/p' firmware/hal/smk_input.h | grep -q 'smk__latch()' && echo checked
 }
-run "SMK-37 pads: the pair's generation taken after the tick's count" pair_gen
+run "SMK-37 pads: the ADC interrupt owns the mux address, not the key timer" adc_owns_mux
 $CC -o "$OUT/smk_wheel_test" tests/smk_wheel_test.c
 run "SMK-37 wheels: BEND UP / DOWN, the calibration (full travel = full range, re-centre), back to 0 at rest" "$OUT/smk_wheel_test"
 $CC -O2 -w -DSMK_MIX=1 -Ibuild/gen -Ifirmware/src -o "$OUT/smk_mix_test" tests/smk_mix_test.c -lm
