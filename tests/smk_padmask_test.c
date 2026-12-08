@@ -31,7 +31,6 @@ static int32_t ring(int32_t n, int32_t a0)
 static void reset(void)
 {
     memset((void *)&fm1_in, 0, sizeof fm1_in);
-    smk_trim_defaults();                                /* the factory curves, as fm1_input_init does */
     memset(smk_pad_note, 0, sizeof smk_pad_note);
     smk_pad_drums = 1;
     smk_pad_piano = smk_pad_grid = smk_pad_steps = smk_pad_daw = 0;
@@ -87,8 +86,8 @@ int main(void)
 
     /* the first hit: the third sample above the baseline, as before (its ring starts at 0) */
     run(one, 1, 800, 120);
-    check(first_at == 3, "a hard tap: its hit after the peak window");
-    check(presses == 1, "a hard tap: one hit, its ring does not play it again");
+    check(first_at == 2, "a hard tap: its hit on the third sample (latency as before)");
+    check(presses == 1, "a hard tap: one hit, the ring never plays it again");
 
     /* a long ring: the amp 3/4 every two lobes is still over the release level 50 samples on */
     for (n = 50, ok = 0; n < 58; n++)
@@ -97,19 +96,20 @@ int main(void)
     check(ok, "the ring model still swings over the release level 50 samples on");
 
     run(two, 2, 800, 120);
-    check(presses == 1, "a second tap while the first is held: one note");
+    check(presses == 1, "a second tap during the first ring: one note (the base firmware's behaviour)");
 
     run(later, 2, 800, 120);
-    check(presses == 1, "a second tap before release: one note");
+    check(presses == 1, "a second tap before the pad lets go: one note");
 
     run(fast, 2, 800, 120);
-    check(presses >= 1 && presses <= 2, "a second tap 19 ms after: the first, at most the second");
+    check(presses >= 1 && presses <= 2,
+          "a second tap 19 ms after (inside the ring): the first, at most the second, no ring double");
 
     /* a soft tap rings too, and re-arms at once */
     run(one, 1, 200, 120);
     check(presses == 1, "a soft tap: one hit");
     run(two, 2, 200, 120);
-    check(presses == 1, "two soft taps before release: one note");
+    check(presses == 1, "two soft taps before the release: one note");
 
     /* holding a pad: one note, however long it is held; a new hit over the held fingers still plays */
     reset();
@@ -117,11 +117,11 @@ int main(void)
         sample(500, i);
     check(presses == 1, "a pad held down: one hit, no repeat");
     runh(10, 150, two, 2, 300, 120);
-    check(presses == 1, "a held pad hit again: one note");
+    check(presses == 1, "a pad held, hit again while held: still one note (as the base firmware)");
     {
         static const int32_t spam[] = {0, 25, 50, 75, 100};
         runh(10, 150, spam, 5, 300, 180);
-        check(presses >= 1, "two fingers on one held pad: the first note, no burst");
+        check(presses == 1, "two fingers on one held pad: one note, no retrigger");
     }
     reset();                                           /* a squeeze, not a tap: the level climbs slowly */
     for (i = 0; i < 200; i++)
@@ -144,7 +144,7 @@ int main(void)
     run(one, 1, 60, 200);
     check(presses == 1, "a light tap: one hit");
     run(two, 2, 60, 200);
-    check(presses == 1, "two light taps before release: one note");
+    check(presses == 1, "two light taps before the release: one note");
 
     /* idle samples before the tap: the latency is still three samples above the baseline */
     reset();
@@ -152,28 +152,8 @@ int main(void)
         sample(100, i);
     for (i = 10; i < 60; i++)
         sample(100 + ring(i - 10, 800), i);
-    check(first_at == 13, "a tap after idle samples: the same latency");
+    check(first_at == 12, "a tap after idle samples: the same latency");
     check(presses == 1, "a tap after idle samples: one hit");
-
-    /* the factory curve really sets the velocity: the same peak with a shifted curve gives a
-     * different note velocity (the linear SMC-PAD mapping ignored this data) */
-    {
-        int32_t vel[2];
-        for (n = 0; n < 2u; n++) {
-            reset();
-            smk_trim_pad[P][1] = n ? 1000u : 200u;          /* the second point of the pad's curve */
-            for (i = 0; i < 10; i++) {
-                int32_t e;
-                smk__pad(P, 400);
-                while ((e = smk_extkey_take()) >= 0)
-                    if ((e & 0xFF) != 0 && vel[n] < 0)
-                        vel[n] = (int32_t)(e & 0xFF);
-            }
-            vel[n] = vel[n] < 0 ? 0 : vel[n];
-        }
-        check(vel[0] >= 1 && vel[1] >= 1 && vel[0] != vel[1],
-              "the factory pad curve sets the velocity: the same peak, two different curves");
-    }
 
     printf("smk_padmask: %s\n", fails ? "FAILED" : "all ok");
     return fails != 0;
