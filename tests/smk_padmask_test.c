@@ -127,6 +127,14 @@ int main(void)
     for (i = 0; i < 200; i++)
         sample(100 + i * 6, i);
     check(presses == 1, "pressure squeezed on gradually: one hit, no repeats");
+    reset();                                           /* the same, dipping under the release level a few samples */
+    for (i = 0; i < 200; i++)
+        sample(100 + i * 6 - (i >= 80 && i < 84 ? 120 : 0), i);
+    check(presses == 1, "a squeeze with a dip: one hit, no repeat");
+    reset();                                           /* and with the ADC's noise on every sample */
+    for (i = 0; i < 200; i++)
+        sample(100 + i * 6 + ((i & 1) ? 40 : -40), i);
+    check(presses == 1, "a noisy squeeze: one hit, no repeat");
 
     /* light taps: the small ring must not come back as more hits */
     run(one, 1, 60, 200);
