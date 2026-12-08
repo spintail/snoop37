@@ -66,6 +66,19 @@ static void run(const int32_t *t, int nt, int32_t a0, int n)
     }
 }
 
+/* the same with a finger resting on the pad from sample h0 (its pressure hold) */
+static void runh(int h0, int32_t hold, const int32_t *t, int nt, int32_t a0, int n)
+{
+    int i, k;
+    reset();
+    for (i = 0; i < n; i++) {
+        int32_t v = 100 + (i >= h0 ? hold : 0);
+        for (k = 0; k < nt; k++)
+            v += ring(i - t[k], a0);
+        sample(v, i);
+    }
+}
+
 int main(void)
 {
     static const int32_t one[] = {0}, two[] = {0, 21}, fast[] = {0, 8}, later[] = {0, 31};
@@ -98,11 +111,18 @@ int main(void)
     run(two, 2, 200, 120);
     check(presses == 2, "two soft taps 50 ms apart: two hits");
 
-    /* holding a pad: one note, however long it is held (the mask never reads a held level as a new hit) */
+    /* holding a pad: one note, however long it is held; a new hit over the held fingers still plays */
     reset();
     for (i = 0; i < 500; i++)
         sample(500, i);
     check(presses == 1, "a pad held down: one hit, no repeat");
+    runh(10, 150, two, 2, 300, 120);
+    check(presses == 2, "a pad held, then hit again 50 ms on: two hits");
+    {
+        static const int32_t spam[] = {0, 25, 50, 75, 100};
+        runh(10, 150, spam, 5, 300, 180);
+        check(presses == 5, "two fingers on one held pad, 25 ms apart: every hit plays");
+    }
 
     /* light taps: the small ring must not come back as more hits */
     run(one, 1, 60, 200);
