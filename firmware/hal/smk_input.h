@@ -18,11 +18,13 @@
  *    wheels, pedal, battery), the 3 muxes share the address from the 595 word.
  *
  * Timing: fm1_input_tick() runs from the 10 kHz TIMER5 ISR. Each tick reads the rows of the column
- * latched one tick ago, latches the word shifted during the last tick, starts the next SPI2 DMA (4 bytes,
- * ~3 us) and runs one ADC conversion (read in the next tick). The order is the stock ISR's, so the matrix
- * codes (col << 4 | row) of the spec apply unchanged. A frame = 16 ticks = 1.6 ms: keys, buttons, encoders
- * and LEDs are processed once per frame. Analog: 8 mux addresses x 3 channels = 24 ticks per cycle; every 8th cycle
- * one more, the battery again (smk__slot_next).
+ * latched one tick ago, latches the word shifted during the last tick and starts the next SPI2 DMA
+ * (4 bytes, ~3 us). The order is the stock ISR's, so the matrix codes (col << 4 | row) of the spec
+ * apply unchanged. A frame = 16 ticks = 1.6 ms: keys, buttons, encoders and LEDs are processed once
+ * per frame. Analog: ten ticks a cycle, one ADC conversion each, chained by the SARADC interrupt:
+ * eight are a mux address with its A pad then its B pad (the ADC IRQ starts B), two are mux C
+ * inputs (faders, wheels, pedal, battery, cycled: each every 4 ms). Every pad is read every 1 ms
+ * (was 2.4 ms), and the battery's first reading is followed by another, the one kept (SMK_SLOT_BATT).
  *
  * Key velocity: the stock two-contact algorithm (T = 10 + frames between contact 1 and contact 2, in the
  * stock's 0.1 ms frames, from the 24 MHz time base here) and its 5-point curves (trimdata at flash 0xC1000,
@@ -172,7 +174,11 @@ static volatile uint8_t smk_extq_w, smk_extq_r;
 static uint8_t fm1_led[SMK_NLED];     /* 1 = lit (button LED i = button i) */
 static volatile uint32_t smk_ledw[2]; /* per LED group: 0xFFFF0000 | low half (LED lines active low) */
 static volatile uint32_t smk_muxw = 0xFFFFFFC7u;  /* AND masks over the whole 32-bit word: only the low half */
-static uint8_t smk_col, smk_grp, smk_slot, smk_acyc, smk_adc_slot = 0xFF;
+static uint8_t smk_col, smk_grp;     /* the key column, the LED group */
+static uint32_t smk_scan;            /* the analog scan's tick (nine a cycle) */
+static uint8_t smk_adc_slot = 0xFF;  /* converting: 0..23, 24 the battery again; 0xFF free */
+static uint8_t smk_adc_pair;         /* its second conversion follows (A -> B, the battery again) */
+static uint8_t smk_adc_gen;          /* the tick it started in: no pair across a tick */
 
 /* ------------------------------------------------------------------ pins --- */
 static void smk__pin_in_pu(uint32_t port, uint32_t m)
@@ -232,20 +238,14 @@ FM1_INLINE void smk__latch(void)
     FM1_PR(FM1_PA, FM1_OUT) &= ~(1u << 1);
 }
 
-/* analog slot s (0..23): mux address s / 3, channel {A, B, C}[s % 3]. Slot 24 (SMK_SLOT_BATT), every 8th cycle after
- * slot 23: the battery (mux C address 7) again. Slot 23 converts it straight after a pad on mux B (ch8): the ADC's
- * sample capacitor comes from that idle pad's low voltage and the battery divider (high impedance) may not charge it
- * in the short sample time, so the reading may come out low (reported: "always 1 bar"). The stock firmware reads the
- * battery only after another mux C conversion (its scan: wheels, then faders / pedal / battery, all ch2) and a whole
- * tick at the address; slot 24 does the same (ch2 kept, address 7 for three ticks). It is the battery's reading
- * (fm1_in.batt); slot 23's stays as batt1st (debug: the two apart = this effect). The pads lose nothing: one tick
- * longer every 8th cycle (19.3 ms instead of 19.2 for 8 cycles) */
+/* analog slot s (0..23): mux address s / 3, channel {A, B, C}[s % 3]. Slot 24 (SMK_SLOT_BATT) is the battery
+ * (mux C address 7) read again: slot 23 converts it straight after a pad on mux B (ch8): the ADC's sample
+ * capacitor comes from that idle pad's low voltage and the battery divider (high impedance) may not charge it
+ * in the short sample time, so the reading may come out low (reported: "always 1 bar"). The stock firmware reads
+ * the battery only after another mux C conversion, and so does the pair here: slot 23's stays as batt1st
+ * (debug: the two apart = this effect), slot 24's is the battery's (fm1_in.batt). */
 #define SMK_SLOT_BATT 24u
 FM1_INLINE uint32_t smk__slot_addr(uint32_t s) { return s >= SMK_SLOT_BATT ? 7u : s / 3u; }
-FM1_INLINE uint32_t smk__slot_next(uint32_t s, uint32_t cyc)   /* the slot after s, in cycle cyc */
-{
-    return s == SMK_SLOT_BATT - 1u && !(cyc & 7u) ? SMK_SLOT_BATT : s >= SMK_SLOT_BATT - 1u ? 0u : s + 1u;
-}
 
 /* -------------------------------------------------------------- velocity --- */
 static uint32_t smk_curve(const uint16_t *t, uint32_t x)   /* stock curve: 5 points -> 1..1023 */
@@ -324,6 +324,8 @@ static void fm1_input_init(void)
     for (i = 0; i < SMK_NPAD; i++)
         fm1_in.pad_base[i] = 100u;                               /* (stock init) */
     smk_col = 0;
+    smk_scan = 0;
+    smk_adc_slot = 0xFFu;
     smk__shift(0);                                               /* the first word: latched on the first tick */
 }
 
@@ -473,14 +475,14 @@ static void fm1__frame(void)
 /* ---------------------------------------------------------------- analog --- */
 #define SMK_PAD_ON 24u            /* above the baseline: a hit starts */
 #define SMK_PAD_OFF 12u           /* below base + this: released */
-#define SMK_PAD_PEAKN 3u          /* samples (2.4 ms apart) for the peak */
+#define SMK_PAD_PEAKN 3u          /* samples (1 ms apart) for the peak */
 /* The mask after a hit. A piezo pad rings: a hard tap's lobes cross the release level again and again,
  * so a release on two low samples followed by the next lobe was a second note (the double trigger).
  * The level (the ring, or the fingers on the pad) is followed window by window (its largest sample),
  * and a pad is masked until a whole window is quiet. Held, only a sharp rise over the level is another
  * hit (a tap, not a squeeze); let go, a window that clears the ring by three eighths is. A steady level
  * never clears its own envelope. The first hit's latency is untouched. */
-#define SMK_PAD_WIN 10u           /* samples a window lasts (~24 ms) */
+#define SMK_PAD_WIN 10u           /* samples a window lasts (~10 ms) */
 #define SMK_PAD_RETRIG 8u          /* a re-attack clears the level by this, and a share of it */
 #define SMK_PAD_EDECAY 7u          /* the envelope between windows: ~0.8 % a sample */
 #define SMK_PAD_JUMP 48u           /* a held pad: a tap raises the signal this much in one sample; a squeeze
@@ -663,44 +665,76 @@ FM1_INLINE void smk__adc_start(uint32_t ch)
     if (SMK_WLA_CON0 & (1u << 14))
         SMK_WLA_CON0 &= ~(1u << 14);
     /* the stock SMK timing (0x407D without IE): start delay 4 x 8 ADC clocks, divider 0b101; done in ~40 us,
-     * well inside a tick. (The FM-1's 0xF04E, delay 15 x 8 at /96, takes ~200 us: it never finished in time.) */
-    SMK_ADC_CON = 0x400Du | ((ch & 0xFu) << 8);
+     * well inside a tick. (The FM-1's 0xF04E, delay 15 x 8 at /96, takes ~200 us: it never finished in time.)
+     * IE (bit 5): the SARADC interrupt chains the pair (smk__adc_irq). */
+    SMK_ADC_CON = 0x402Du | ((ch & 0xFu) << 8);
     SMK_ADC_CON |= 0x10u;
     SMK_ADC_CON |= 0x40u;
+}
+
+/* ------------------------------------------ analog: the tick and the SARADC IRQ --- */
+/* Ten ticks a cycle: eight mux addresses (the A pad, then its B pad chained from the
+ * interrupt) and two mux C inputs (faders, wheels, pedal, battery, cycled). Each pad every
+ * 1 ms. The battery's first reading is followed by another on the same channel, the one
+ * kept (SMK_SLOT_BATT: the sample capacitor came from a pad on another channel). */
+#define SMK_SCAN_TICKS 10u
+
+static uint32_t smk__scan_slot(uint32_t scan)   /* the slot this tick converts */
+{
+    uint32_t t = scan % SMK_SCAN_TICKS;
+    return t < 8u ? t * 3u : (((scan / SMK_SCAN_TICKS) * 2u + t - 8u) & 7u) * 3u + 2u;
+}
+
+static void smk__adc_go(uint32_t slot)          /* start it; its pair follows in the IRQ */
+{
+    smk_adc_slot = (uint8_t)slot;
+    smk_adc_gen = (uint8_t)smk_scan;            /* the tick: the pair must stay in it (the address) */
+    smk_adc_pair = (uint8_t)(slot % 3u == 0u || slot == SMK_SLOT_BATT - 1u);
+    smk__adc_start(slot % 3u == 0u ? SMK_ADC_PADA : slot % 3u == 1u ? SMK_ADC_PADB : SMK_ADC_MUXC);
+}
+
+/* the SARADC interrupt (main.c fm1_saradc_irq, hal/fm1_isr.S isr_saradc): the result, then the
+ * pair (the B pad of the same address, the battery again) while the tick has not moved on */
+static void smk__adc_irq(void)
+{
+    uint32_t s = smk_adc_slot;
+    if (s == 0xFFu)
+        return;
+    if (!(SMK_ADC_CON & 0x80u)) {
+        fm1_in.adc_miss++;
+        return;
+    }
+    fm1_in.adc_ok++;
+    smk__analog(s, SMK_ADC_RES & 0x3FFu);
+    SMK_ADC_CON = 0x40u;
+    SMK_ADC_CON = 0;
+    if (smk_adc_pair && (uint8_t)smk_scan == smk_adc_gen) {
+        smk_adc_pair = 0;
+        s = s == SMK_SLOT_BATT - 1u ? SMK_SLOT_BATT : s + 1u;
+        smk_adc_slot = (uint8_t)s;
+        smk__adc_start(s == SMK_SLOT_BATT ? SMK_ADC_MUXC : SMK_ADC_PADB);
+    } else {
+        smk_adc_pair = 0;
+        smk_adc_slot = 0xFFu;
+    }
 }
 
 /* ------------------------------------------------------------------- tick --- */
 /* one column per call, from the 10 kHz timer ISR (the stock ISR's order, see top) */
 static void fm1_input_tick(void)
 {
-    static const uint8_t CH[3] = {SMK_ADC_PADA, SMK_ADC_PADB, SMK_ADC_MUXC};
-    uint32_t col = smk_col, next;
-    if (smk_adc_slot != 0xFF) {                              /* the conversion of the last tick */
-        if (SMK_ADC_CON & 0x80u) {
-            fm1_in.adc_ok++;
-            smk__analog(smk_adc_slot, SMK_ADC_RES & 0x3FFu);
-        } else {
-            fm1_in.adc_miss++;
-        }
-        SMK_ADC_CON = 0x40u;
-        SMK_ADC_CON = 0;
-        smk_adc_slot = 0xFF;
-    }
+    uint32_t col = smk_col, next, slot = smk__scan_slot(smk_scan);
     fm1_in.raw[col] = (uint8_t)smk__rows();
     if (col == 0u)                                           /* a new frame: its LED group */
         smk__common(smk_grp);
     smk__latch();                                            /* the word shifted last tick */
     next = (col + 1u) & 15u;
     smk_col = (uint8_t)next;
+    if (smk_adc_slot == 0xFFu)                                /* the ADC is free: this tick's slot */
+        smk__adc_go(slot);                                   /* (its address was latched now) */
+    smk_scan++;
     /* the mux address for the slot after this one goes out with the next word */
-    {
-        uint32_t s = smk_slot, ns = smk__slot_next(s, smk_acyc);
-        smk__adc_start(s >= SMK_SLOT_BATT ? SMK_ADC_MUXC : CH[s % 3u]);   /* this slot: its address was latched now */
-        smk_adc_slot = (uint8_t)s;
-        smk_slot = (uint8_t)ns;
-        smk_acyc = (uint8_t)(smk_acyc + !ns);
-        smk_muxw = 0xFFFFFFC7u | smk__slot_addr(ns) << 3;
-    }
+    smk_muxw = 0xFFFFFFC7u | smk__slot_addr(smk__scan_slot(smk_scan)) << 3;
     if (next == 0u)
         fm1__frame();                                        /* (before the shift: column 0 carries the new LED group) */
     smk__shift(next);

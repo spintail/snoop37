@@ -9,6 +9,7 @@ extern uint32_t _data_start[], _data_end[], _data_load[], _bss_start[], _bss_end
 extern uint32_t _pool_start[], _pool_end[], _rt_start[], _rt_end[], _rt_load[];
 extern uint32_t _c1_start[], _c1_end[], _c1_load[];
 extern uint32_t _lr_start[], _lr_end[];
+extern void isr_saradc(void);                    /* hal/fm1_isr.S: the SARADC interrupt */
 
 /* .lowram (app.ld): the SRAM between the second core's loop and the boot status words at 0x01C07F00, which no
  * FM-1 firmware had used before (Felucca's map keeps it for RAM-run debug, which SLOOP has no build for). It holds
@@ -66,6 +67,13 @@ UI_SMALL static uint32_t stack_sp(void) { return fm1_sp(); }
  * access) and the consumer side of the audio ring, and usb_poll never runs nested, so the two never
  * interleave. The time spent nested is handed to the audio ISR: its load figures stay render-only.
  * (After Felucca 1.0.) */
+#if BOARD_SMK37
+void fm1_saradc_irq(void)                        /* via isr_saradc (hal/fm1_isr.S) */
+{
+    smk__adc_irq();
+}
+#endif
+
 void fm1_timer5_irq(void)
 {
     static uint32_t sub, owed;
@@ -313,6 +321,9 @@ UI_SMALL static void fm1_main(void)
     felucca_dbg.prev_frames = felucca_dbg.ui_frames;
     felucca_dbg.prev_rst = fm1_boot.p3_rst;
     fm1_input_init();
+#if BOARD_SMK37
+    fm1_irq_attach(FM1_IRQ_SARADC, isr_saradc, 5u);   /* the pad pairs, under the tick and the audio */
+#endif
     fm1_adc_init();
 #if BOARD_SMK37 && FELUCCA_FLASH
     if (flash_ok)                                   /* the factory key / pad velocity curves (USRTRIM, read only) */
