@@ -469,6 +469,8 @@ static void fm1__frame(void)
  * velocity comes from the unit's factory 5-point curve in USRTRIM (the SMC-PAD uses a fixed 150/80
  * and a linear curve because its FSRs read 0 at rest). */
 #define SMK_PAD_PEAKN 4u          /* ~9 ms at 2.4 ms a sample, the SMC-PAD's ATTACK_TICKS */
+#define SMK_PAD_ON 50u            /* over the baseline: 150 at a 100 baseline, the SMC-PAD's on level */
+#define SMK_PAD_OFF 25u           /* under the baseline: 75, its 80 off level */
 
 static void smk__padq(uint32_t pad, uint32_t vel)     /* a pad hit (vel) or release (0): its white key */
 {
@@ -521,9 +523,8 @@ static void smk__pad(uint32_t p, uint32_t raw)
     uint32_t st = fm1_in.pad_st[p], base = fm1_in.pad_base[p];
     fm1_in.pad_raw[p] = (uint16_t)raw;
     if (st == 0u) {
-        /* the factory curve's first point sets the hysteresis: 50 by default, i.e. 150 on / 75 off
-         * at a baseline of 100 - the SMC-PAD's 150/80 with its rest at 0 */
-        if (raw > base + smk_trim_pad[p][0]) {
+        /* the SMC-PAD's 150/80 translated onto our ~100 baseline; the factory curve is for velocity */
+        if (raw > base + SMK_PAD_ON) {
             fm1_in.pad_st[p] = 1;
             fm1_in.pad_peak[p] = (uint16_t)raw;
         } else if (base > raw) {
@@ -544,7 +545,7 @@ static void smk__pad(uint32_t p, uint32_t raw)
         smk__padq(p, smk_vel7(smk_curve(smk_trim_pad[p], fm1_in.pad_peak[p])));
         return;
     }
-    if (raw + smk_trim_pad[p][0] / 2u < base) {
+    if (raw + SMK_PAD_OFF < base) {
         fm1_in.pad_st[p] = 0;
         smk__padq(p, 0);
     }
