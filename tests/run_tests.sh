@@ -126,7 +126,12 @@ run "SMK-37 PEDAL jack: the keys' sustain (CC 64 in the synth, CC 64 out), after
 $CC -O2 -w -Ifirmware/hal -o "$OUT/smk_scan_test" tests/smk_scan_test.c
 run "SMK-37 analog scan: every input once a cycle, the battery read again after a mux C conversion" "$OUT/smk_scan_test"
 $CC -O2 -w -Ifirmware/hal -o "$OUT/smk_padmask_test" tests/smk_padmask_test.c
-run "SMK-37 pads' mask: one hard tap one hit (its ring never doubles), quick hits after it still play" "$OUT/smk_padmask_test"
+run "SMK-37 pads: one hit per tap, release and quick hits after it, no repeat while held" "$OUT/smk_padmask_test"
+# the scan is polled from TIMER5: no SARADC interrupt owns the 595 word (that version disturbed other inputs)
+no_adc_irq() {
+    ! grep -q 'smk__adc_irq' firmware/hal/smk_input.h && ! grep -q 'isr_saradc' firmware/src/main.c && echo checked
+}
+run "SMK-37 pads: the input scan is the proven polled one, no SARADC IRQ" no_adc_irq
 $CC -o "$OUT/smk_wheel_test" tests/smk_wheel_test.c
 run "SMK-37 wheels: BEND UP / DOWN, the calibration (full travel = full range, re-centre), back to 0 at rest" "$OUT/smk_wheel_test"
 $CC -O2 -w -DSMK_MIX=1 -Ibuild/gen -Ifirmware/src -o "$OUT/smk_mix_test" tests/smk_mix_test.c -lm

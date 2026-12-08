@@ -135,6 +135,10 @@ int main(void)
     for (i = 0; i < 200; i++)
         sample(100 + i * 6 + ((i & 1) ? 40 : -40), i);
     check(presses == 1, "a noisy squeeze: one hit, no repeat");
+    reset();                                           /* a fast squeeze: the level climbs 15 a sample */
+    for (i = 0; i < 150; i++)
+        sample(100 + i * 15, i);
+    check(presses == 1, "a fast squeeze: one hit, no repeat");
 
     /* light taps: the small ring must not come back as more hits */
     run(one, 1, 60, 200);
