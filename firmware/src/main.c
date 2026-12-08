@@ -67,12 +67,12 @@ UI_SMALL static uint32_t stack_sp(void) { return fm1_sp(); }
  * access) and the consumer side of the audio ring, and usb_poll never runs nested, so the two never
  * interleave. The time spent nested is handed to the audio ISR: its load figures stay render-only.
  * (After Felucca 1.0.) */
-#if BOARD_SMK37
 void fm1_saradc_irq(void)                        /* via isr_saradc (hal/fm1_isr.S) */
 {
+#if BOARD_SMK37
     smk__adc_irq();
-}
 #endif
+}
 
 void fm1_timer5_irq(void)
 {

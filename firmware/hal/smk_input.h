@@ -327,6 +327,8 @@ static void fm1_input_init(void)
     smk_col = 0;
     smk_scan = 0;
     smk_adc_slot = 0xFFu;
+    SMK_ADC_CON = 0x40u;                                        /* no stale done bit at the IRQ's attach */
+    SMK_ADC_CON = 0;
     smk__shift(0);                                               /* the first word: latched on the first tick */
 }
 
@@ -700,8 +702,11 @@ static void smk__adc_go(uint32_t slot)          /* start it; its pair follows in
 static void smk__adc_irq(void)
 {
     uint32_t s = smk_adc_slot;
-    if (s == 0xFFu)
+    if (s == 0xFFu) {                                /* no conversion of ours: a stale request, drop it */
+        SMK_ADC_CON = 0x40u;
+        SMK_ADC_CON = 0;
         return;
+    }
     if (!(SMK_ADC_CON & 0x80u)) {
         fm1_in.adc_miss++;
         return;
