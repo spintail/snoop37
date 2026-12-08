@@ -30,12 +30,12 @@ int main(void)
                 batt++;
         }
     }
-    check(SMK_SCAN_TICKS == 10u && bad == 0, "ten ticks a cycle: 8 pad addresses (A, then B) and 2 mux C inputs");
+    check(SMK_SCAN_TICKS == 12u && bad == 0, "twelve ticks a cycle: 8 pad addresses (A, then B) and 4 mux C inputs");
     for (a = 0, bad = 0; a < 8u; a++)
-        if (seen_a[a] != 8u || seen_c[a] != 2u)
+        if (seen_a[a] != 8u || seen_c[a] != 4u)
             bad++;
-    check(bad == 0, "8 cycles: every pad address 8 times, every mux C input twice");
-    check(batt == 2u && smk__scan_slot(39u) == 7u * 3u + 2u,
+    check(bad == 0, "8 cycles: every pad address 8 times, every mux C input 4 times (2.4 ms)");
+    check(batt == 4u && smk__scan_slot(23u) == 7u * 3u + 2u,
           "the battery (mux C address 7) in its turn, slot 23, then read again (slot 24)");
 
     fm1_in.batt = fm1_in.batt1st = 0;

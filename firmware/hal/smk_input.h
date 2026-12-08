@@ -21,10 +21,11 @@
  * latched one tick ago, latches the word shifted during the last tick and starts the next SPI2 DMA
  * (4 bytes, ~3 us). The order is the stock ISR's, so the matrix codes (col << 4 | row) of the spec
  * apply unchanged. A frame = 16 ticks = 1.6 ms: keys, buttons, encoders and LEDs are processed once
- * per frame. Analog: ten ticks a cycle, one ADC conversion each, chained by the SARADC interrupt:
- * eight are a mux address with its A pad then its B pad (the ADC IRQ starts B), two are mux C
- * inputs (faders, wheels, pedal, battery, cycled: each every 4 ms). Every pad is read every 1 ms
- * (was 2.4 ms), and the battery's first reading is followed by another, the one kept (SMK_SLOT_BATT).
+ * per frame. Analog: twelve ticks a cycle, one ADC conversion each, chained by the SARADC interrupt:
+ * eight are a mux address with its A pad then its B pad (the ADC IRQ starts B), four are mux C
+ * inputs (faders, wheels, pedal, battery, cycled: each every 2.4 ms, as before). Every pad is read
+ * every 1.2 ms (was 2.4 ms), and the battery's first reading is followed by another, the one kept
+ * (SMK_SLOT_BATT).
  *
  * Key velocity: the stock two-contact algorithm (T = 10 + frames between contact 1 and contact 2, in the
  * stock's 0.1 ms frames, from the 24 MHz time base here) and its 5-point curves (trimdata at flash 0xC1000,
@@ -475,14 +476,14 @@ static void fm1__frame(void)
 /* ---------------------------------------------------------------- analog --- */
 #define SMK_PAD_ON 24u            /* above the baseline: a hit starts */
 #define SMK_PAD_OFF 12u           /* below base + this: released */
-#define SMK_PAD_PEAKN 3u          /* samples (1 ms apart) for the peak */
+#define SMK_PAD_PEAKN 3u          /* samples (1.2 ms apart) for the peak */
 /* The mask after a hit. A piezo pad rings: a hard tap's lobes cross the release level again and again,
  * so a release on two low samples followed by the next lobe was a second note (the double trigger).
  * The level (the ring, or the fingers on the pad) is followed window by window (its largest sample),
  * and a pad is masked until a whole window is quiet. Held, only a sharp rise over the level is another
  * hit (a tap, not a squeeze); let go, a window that clears the ring by three eighths is. A steady level
  * never clears its own envelope. The first hit's latency is untouched. */
-#define SMK_PAD_WIN 10u           /* samples a window lasts (~10 ms) */
+#define SMK_PAD_WIN 10u           /* samples a window lasts (~12 ms) */
 #define SMK_PAD_RETRIG 8u          /* a re-attack clears the level by this, and a share of it */
 #define SMK_PAD_EDECAY 7u          /* the envelope between windows: ~0.8 % a sample */
 #define SMK_PAD_JUMP 48u           /* a held pad: a tap raises the signal this much in one sample; a squeeze
@@ -673,16 +674,17 @@ FM1_INLINE void smk__adc_start(uint32_t ch)
 }
 
 /* ------------------------------------------ analog: the tick and the SARADC IRQ --- */
-/* Ten ticks a cycle: eight mux addresses (the A pad, then its B pad chained from the
- * interrupt) and two mux C inputs (faders, wheels, pedal, battery, cycled). Each pad every
- * 1 ms. The battery's first reading is followed by another on the same channel, the one
- * kept (SMK_SLOT_BATT: the sample capacitor came from a pad on another channel). */
-#define SMK_SCAN_TICKS 10u
+/* Twelve ticks a cycle: eight mux addresses (the A pad, then its B pad chained from the
+ * interrupt) and four mux C inputs (faders, wheels, pedal, battery, cycled: each every
+ * 2.4 ms, its old rate). Each pad every 1.2 ms. The battery's first reading is followed by
+ * another on the same channel, the one kept (SMK_SLOT_BATT: the sample capacitor came from
+ * a pad on another channel). */
+#define SMK_SCAN_TICKS 12u
 
 static uint32_t smk__scan_slot(uint32_t scan)   /* the slot this tick converts */
 {
     uint32_t t = scan % SMK_SCAN_TICKS;
-    return t < 8u ? t * 3u : (((scan / SMK_SCAN_TICKS) * 2u + t - 8u) & 7u) * 3u + 2u;
+    return t < 8u ? t * 3u : (((scan / SMK_SCAN_TICKS) * 4u + t - 8u) & 7u) * 3u + 2u;
 }
 
 static void smk__adc_go(uint32_t slot)          /* start it; its pair follows in the IRQ */
