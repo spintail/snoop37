@@ -7,6 +7,7 @@
 #define BOARD_SMK37 1
 #include "smk_input.h"
 #include <stdio.h>
+#include <string.h>
 static int fails;
 static void check(int ok, const char *what) { printf("smk_scan: %-74s %s\n", what, ok ? "ok" : "FAIL"); fails += !ok; }
 
@@ -37,6 +38,12 @@ int main(void)
     check(bad == 0, "8 cycles: every pad address 8 times, every mux C input 4 times (2.4 ms)");
     check(batt == 4u && smk__scan_slot(23u) == 7u * 3u + 2u,
           "the battery (mux C address 7) in its turn, slot 23, then read again (slot 24)");
+
+    memset((void *)&fm1_in, 0, sizeof fm1_in);
+    smk__analog(0, 900);                                 /* mux A of address 0: pad 1 */
+    a = fm1_in.pad_st[SMK_PADMUX[0]];
+    smk__analog(1, 900);                                 /* mux B of address 0: pad 9, the bottom row */
+    check(a == 1u && fm1_in.pad_st[SMK_PADMUX[0] + 8u] == 1u, "slot 0/1: the A pad then its B pair");
 
     fm1_in.batt = fm1_in.batt1st = 0;
     smk__analog(23, 540);

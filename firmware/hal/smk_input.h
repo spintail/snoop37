@@ -154,6 +154,8 @@ static volatile struct {
     uint8_t pad_jump[SMK_NPAD];  /* a sharp rise since the window began */
     uint16_t pad_h[SMK_NPAD][4]; /* the four samples before: a tap's rise over them, a squeeze's is small */
     uint8_t pad_hidx[SMK_NPAD];  /* the oldest of them */
+    uint16_t pad_cand[SMK_NPAD]; /* a sharp rise not yet played: a hit once it falls back, a squeeze never */
+    uint8_t pad_ccnt[SMK_NPAD];  /* samples since it last rose */
     uint16_t fad_acc[4];         /* faders: 0..1023 IIR */
     uint8_t fader[4];            /* 0..127 */
     uint16_t wheel[2], pedal, batt;   /* raw 0..1023 (mux C addresses 4, 5, 6, 7) */
@@ -488,8 +490,9 @@ static void fm1__frame(void)
 #define SMK_PAD_WIN 10u           /* samples a window lasts (~12 ms) */
 #define SMK_PAD_RETRIG 8u          /* a re-attack clears the level by this, and a share of it */
 #define SMK_PAD_EDECAY 7u          /* the envelope between windows: ~0.8 % a sample */
-#define SMK_PAD_JUMP 48u           /* a held pad: a tap raises the signal this much in one sample; a squeeze
-                                   * raises it a little at a time, however far it goes */
+#define SMK_PAD_JUMP 48u           /* a held pad: a tap raises the signal this much in four samples; a
+                                   * squeeze raises it a little at a time, however far it goes */
+#define SMK_PAD_CFALL 6u           /* a candidate that stays up this long is a squeeze, dropped */
 
 static void smk__padq(uint32_t pad, uint32_t vel)     /* a pad hit (vel) or release (0): its white key */
 {
@@ -542,6 +545,7 @@ static void smk__padhit(uint32_t p, uint32_t pk)     /* a hit over the mask: end
     if (fm1_in.pad_st[p] == 0x80u)
         smk__padq(p, 0);
     fm1_in.pad_st[p] = 0x80;
+    fm1_in.pad_cand[p] = 0;                             /* the rise is played now */
     fm1_in.pad_env[p] = 0xFFFFu;                        /* its own first window */
     fm1_in.pad_low[p] = 0;
     smk__padq(p, smk_vel7(smk_curve(smk_trim_pad[p], pk)));
@@ -585,10 +589,23 @@ static void smk__pad(uint32_t p, uint32_t raw)
                                                             * squeeze stay small, a tap is a step */
         if (j >= SMK_PAD_JUMP)
             fm1_in.pad_jump[p] = 1;                         /* a tap, not a squeeze, in this window */
-        if (st == 0x80u &&
-            j >= SMK_PAD_JUMP && v > (uint32_t)fm1_in.pad_env[p] + fm1_in.pad_env[p] / 4u + SMK_PAD_RETRIG) {
-            smk__padhit(p, v + base > 1023u ? 1023u : v + base);   /* held: a sharp rise over the level */
-            return;
+        if (st == 0x80u && fm1_in.pad_cand[p]) {            /* a sharp rise, seen before it is a hit */
+            uint32_t c = fm1_in.pad_cand[p];
+            if (v > c) {                                   /* still rising: a squeeze looks like this */
+                fm1_in.pad_cand[p] = (uint16_t)v;
+                fm1_in.pad_ccnt[p] = 0;
+            } else if (v + v < c) {                         /* fallen to half: a tap, play it */
+                fm1_in.pad_cand[p] = 0;
+                if (st == 0x80u)
+                    smk__padhit(p, c + base > 1023u ? 1023u : c + base);
+            } else if (++fm1_in.pad_ccnt[p] >= SMK_PAD_CFALL) {
+                fm1_in.pad_cand[p] = 0;                     /* stayed up: a squeeze */
+            }
+        }
+        if (st == 0x80u && !fm1_in.pad_cand[p] && j >= SMK_PAD_JUMP &&
+            v > (uint32_t)fm1_in.pad_env[p] + fm1_in.pad_env[p] / 4u + SMK_PAD_RETRIG) {
+            fm1_in.pad_cand[p] = (uint16_t)v;               /* held: a sharp rise over the level */
+            fm1_in.pad_ccnt[p] = 0;
         }
         if (v > fm1_in.pad_wmax[p])
             fm1_in.pad_wmax[p] = (uint16_t)v;
@@ -737,9 +754,10 @@ static void fm1_input_tick(void)
     smk__latch();                                            /* the word shifted last tick */
     next = (col + 1u) & 15u;
     smk_col = (uint8_t)next;
-    if (smk_adc_slot == 0xFFu)                                /* the ADC is free: this tick's slot */
-        smk__adc_go(slot);                                   /* (its address was latched now) */
     smk_scan++;
+    if (smk_adc_slot == 0xFFu)                                /* the ADC is free: this tick's slot */
+        smk__adc_go(slot);                                   /* (its address was latched now; the
+                                                              * generation is the tick after this) */
     /* the mux address for the slot after this one goes out with the next word */
     smk_muxw = 0xFFFFFFC7u | smk__slot_addr(smk__scan_slot(smk_scan)) << 3;
     if (next == 0u)

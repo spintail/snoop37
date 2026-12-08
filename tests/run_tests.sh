@@ -127,6 +127,12 @@ $CC -O2 -w -Ifirmware/hal -o "$OUT/smk_scan_test" tests/smk_scan_test.c
 run "SMK-37 analog scan: every input once a cycle, the battery read again after a mux C conversion" "$OUT/smk_scan_test"
 $CC -O2 -w -Ifirmware/hal -o "$OUT/smk_padmask_test" tests/smk_padmask_test.c
 run "SMK-37 pads' mask: one hard tap one hit (its ring never doubles), quick hits after it still play" "$OUT/smk_padmask_test"
+# the A -> B pair's generation is the tick's count *after* it: smk_scan++ before smk__adc_go, or the B
+# pad (the bottom row) and the battery's second reading are dropped in the A conversion's IRQ
+pair_gen() {
+    sed -n '/^static void fm1_input_tick/,/^}/p' firmware/hal/smk_input.h | grep -A2 'smk_scan++' | grep -q 'smk__adc_go' && echo checked
+}
+run "SMK-37 pads: the pair's generation taken after the tick's count" pair_gen
 $CC -o "$OUT/smk_wheel_test" tests/smk_wheel_test.c
 run "SMK-37 wheels: BEND UP / DOWN, the calibration (full travel = full range, re-centre), back to 0 at rest" "$OUT/smk_wheel_test"
 $CC -O2 -w -DSMK_MIX=1 -Ibuild/gen -Ifirmware/src -o "$OUT/smk_mix_test" tests/smk_mix_test.c -lm
