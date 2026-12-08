@@ -31,6 +31,7 @@ static int32_t ring(int32_t n, int32_t a0)
 static void reset(void)
 {
     memset((void *)&fm1_in, 0, sizeof fm1_in);
+    smk_trim_defaults();                                /* the factory curves, as fm1_input_init does */
     memset(smk_pad_note, 0, sizeof smk_pad_note);
     smk_pad_drums = 1;
     smk_pad_piano = smk_pad_grid = smk_pad_steps = smk_pad_daw = 0;
@@ -153,6 +154,26 @@ int main(void)
         sample(100 + ring(i - 10, 800), i);
     check(first_at == 13, "a tap after idle samples: the same latency");
     check(presses > 1, "pure SMC-PAD: ring lobes retrigger after a tap");
+
+    /* the factory curve really sets the velocity: the same peak with a shifted curve gives a
+     * different note velocity (the linear SMC-PAD mapping ignored this data) */
+    {
+        int32_t vel[2];
+        for (n = 0; n < 2u; n++) {
+            reset();
+            smk_trim_pad[P][1] = n ? 1000u : 200u;          /* the second point of the pad's curve */
+            for (i = 0; i < 10; i++) {
+                int32_t e;
+                smk__pad(P, 400);
+                while ((e = smk_extkey_take()) >= 0)
+                    if ((e & 0xFF) != 0 && vel[n] < 0)
+                        vel[n] = (int32_t)(e & 0xFF);
+            }
+            vel[n] = vel[n] < 0 ? 0 : vel[n];
+        }
+        check(vel[0] >= 1 && vel[1] >= 1 && vel[0] != vel[1],
+              "the factory pad curve sets the velocity: the same peak, two different curves");
+    }
 
     printf("smk_padmask: %s\n", fails ? "FAILED" : "all ok");
     return fails != 0;

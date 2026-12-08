@@ -313,6 +313,8 @@ static void fm1_input_init(void)
     SMK_SPI2_CON |= 1u;
     for (i = 0; i < FM1_NENC; i++)
         fm1_in.enc_last[i] = 0xFF;
+    for (i = 0; i < SMK_NPAD; i++)
+        fm1_in.pad_base[i] = 100u;                               /* (stock init) */
     smk_col = 0;
     smk__shift(0);                                               /* the first word: latched on the first tick */
 }
@@ -463,11 +465,10 @@ static void fm1__frame(void)
 /* ---------------------------------------------------------------- analog --- */
 /* The SMC-PAD's pad machine, with absolute thresholds and a fixed peak window. IDLE -> ATTACK on the
  * on threshold, the peak of the window gives the velocity, then HELD until the off threshold. No
- * re-trigger while held, no baseline tracking, no debounce. */
-#define SMK_PAD_ON 150u           /* the SMC-PAD's on threshold */
-#define SMK_PAD_OFF 80u           /* its off threshold */
-#define SMK_PAD_PEAKN 4u          /* ~9 ms at 2.4 ms a sample, its ATTACK_TICKS */
-#define SMK_PAD_FULL 960u         /* velocity 127 from here up (its PAD_FULL) */
+ * re-trigger while held, no debounce. The thresholds sit over the pad's tracking baseline and the
+ * velocity comes from the unit's factory 5-point curve in USRTRIM (the SMC-PAD uses a fixed 150/80
+ * and a linear curve because its FSRs read 0 at rest). */
+#define SMK_PAD_PEAKN 4u          /* ~9 ms at 2.4 ms a sample, the SMC-PAD's ATTACK_TICKS */
 
 static void smk__padq(uint32_t pad, uint32_t vel)     /* a pad hit (vel) or release (0): its white key */
 {
@@ -517,12 +518,18 @@ static void smk__padq(uint32_t pad, uint32_t vel)     /* a pad hit (vel) or rele
 
 static void smk__pad(uint32_t p, uint32_t raw)
 {
-    uint32_t st = fm1_in.pad_st[p];
+    uint32_t st = fm1_in.pad_st[p], base = fm1_in.pad_base[p];
     fm1_in.pad_raw[p] = (uint16_t)raw;
     if (st == 0u) {
-        if (raw > SMK_PAD_ON) {
+        /* the factory curve's first point sets the hysteresis: 50 by default, i.e. 150 on / 75 off
+         * at a baseline of 100 - the SMC-PAD's 150/80 with its rest at 0 */
+        if (raw > base + smk_trim_pad[p][0]) {
             fm1_in.pad_st[p] = 1;
             fm1_in.pad_peak[p] = (uint16_t)raw;
+        } else if (base > raw) {
+            fm1_in.pad_base[p] = (uint16_t)(base - 1u);          /* the baseline follows (stock) */
+        } else if (base < smk_trim_pad[p][0]) {
+            fm1_in.pad_base[p] = (uint16_t)(base + 2u);
         }
         return;
     }
@@ -534,14 +541,10 @@ static void smk__pad(uint32_t p, uint32_t raw)
             return;
         }
         fm1_in.pad_st[p] = 0x80;
-        {
-            uint32_t pk = fm1_in.pad_peak[p], vel;
-            vel = pk > SMK_PAD_ON ? (pk - SMK_PAD_ON) * 127u / (SMK_PAD_FULL - SMK_PAD_ON) : 1u;
-            smk__padq(p, vel < 1u ? 1u : vel > 127u ? 127u : vel);
-        }
+        smk__padq(p, smk_vel7(smk_curve(smk_trim_pad[p], fm1_in.pad_peak[p])));
         return;
     }
-    if (raw < SMK_PAD_OFF) {
+    if (raw + smk_trim_pad[p][0] / 2u < base) {
         fm1_in.pad_st[p] = 0;
         smk__padq(p, 0);
     }
