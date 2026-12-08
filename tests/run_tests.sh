@@ -126,7 +126,7 @@ run "SMK-37 PEDAL jack: the keys' sustain (CC 64 in the synth, CC 64 out), after
 $CC -O2 -w -Ifirmware/hal -o "$OUT/smk_scan_test" tests/smk_scan_test.c
 run "SMK-37 analog scan: every input once a cycle, the battery read again after a mux C conversion" "$OUT/smk_scan_test"
 $CC -O2 -w -Ifirmware/hal -o "$OUT/smk_padmask_test" tests/smk_padmask_test.c
-run "SMK-37 pads' mask: one hard tap one hit (its ring never doubles), quick hits after it still play" "$OUT/smk_padmask_test"
+run "SMK-37 pads: one hit per tap, release and quick hits after it, no repeat while held" "$OUT/smk_padmask_test"
 # the A -> B pair's generation is the tick's count *after* it: smk_scan++ before smk__adc_go, or the B
 # pad (the bottom row) and the battery's second reading are dropped in the A conversion's IRQ
 pair_gen() {
