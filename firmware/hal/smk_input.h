@@ -144,10 +144,7 @@ static volatile struct {
     uint8_t pad_st[SMK_NPAD];    /* 0 idle, 1..SMK_PAD_PEAKN collecting the peak, 0x80 held */
     uint8_t pad_low[SMK_NPAD];   /* quiet samples, for release and the re-arm */
     uint8_t pad_press[SMK_NPAD]; /* pressure 0..127 while held */
-    uint16_t pad_held[SMK_NPAD]; /* the held level, slowly followed: a tap steps over it, a squeeze does not */
     uint8_t pad_blk[SMK_NPAD];   /* samples of blanking after a hit: the ring is not a new note */
-    uint16_t pad_h[SMK_NPAD][4]; /* four samples before: a tap is a step, a squeeze a ramp, noise cancels */
-    uint8_t pad_hidx[SMK_NPAD];
     uint16_t fad_acc[4];         /* faders: 0..1023 IIR */
     uint8_t fader[4];            /* 0..127 */
     uint16_t wheel[2], pedal, batt;   /* raw 0..1023 (mux C addresses 4, 5, 6, 7) */
@@ -471,12 +468,10 @@ static void fm1__frame(void)
 /* The pad detector, the M-VAVE scheme (as in the SMC-PAD): a threshold above the baseline starts a
  * short peak window, the peak gives the velocity, a lower threshold ends the note. Nothing masks the
  * ring window by window. A pad still held can be hit again: its level is followed slowly, and only a
- * step over that level (a tap, not a squeeze) starts the next note. */
+ * re-trigger while it is held: a gradual press is one note, however far it climbs. */
 #define SMK_PAD_ON 24u            /* above the baseline: a hit starts */
 #define SMK_PAD_OFF 12u           /* below base + this: released */
 #define SMK_PAD_PEAKN 3u          /* samples (1.2 ms apart) for the peak */
-#define SMK_PAD_RETRIG 32u        /* a step over a held level (plus an eighth of it) is a new hit */
-#define SMK_PAD_JUMP 56u          /* a held tap steps this much over the last four samples */
 #define SMK_PAD_REL 4u            /* quiet samples before the re-arm, so the ring cannot double */
 #define SMK_PAD_BLANK 16u         /* samples after a hit with no release / retrigger: the ring's lobes */
 
@@ -529,9 +524,6 @@ static void smk__padq(uint32_t pad, uint32_t vel)     /* a pad hit (vel) or rele
 static void smk__pad(uint32_t p, uint32_t raw)
 {
     uint32_t base = fm1_in.pad_base[p], st = fm1_in.pad_st[p];
-    int32_t v = (int32_t)raw - (int32_t)base, d;
-    if (v < 0)
-        v = 0;
     fm1_in.pad_raw[p] = (uint16_t)raw;
     if (st == 0u) {
         if (raw > base + SMK_PAD_ON) {
@@ -553,29 +545,12 @@ static void smk__pad(uint32_t p, uint32_t raw)
         }
         fm1_in.pad_st[p] = 0x80;
         fm1_in.pad_low[p] = 0;
-        fm1_in.pad_held[p] = (uint16_t)(fm1_in.pad_peak[p] > base ? fm1_in.pad_peak[p] - base : 0u);
         fm1_in.pad_blk[p] = SMK_PAD_BLANK;                  /* the ring first */
         smk__padq(p, smk_vel7(smk_curve(smk_trim_pad[p], fm1_in.pad_peak[p])));
         return;
     }
-    d = v - (int32_t)fm1_in.pad_held[p];                    /* a tap steps, a squeeze climbs */
-    if (fm1_in.pad_blk[p]) {                                /* the ring, not another note */
+    if (fm1_in.pad_blk[p])                                  /* the ring, not a release */
         fm1_in.pad_blk[p]--;
-    } else {
-        uint32_t h = fm1_in.pad_h[p][0] + fm1_in.pad_h[p][1] + fm1_in.pad_h[p][2] + fm1_in.pad_h[p][3];
-        h /= 4u;
-        if (v > (int32_t)h && v - (int32_t)h >= SMK_PAD_JUMP &&
-            v > (int32_t)fm1_in.pad_held[p] + (int32_t)fm1_in.pad_held[p] / 8u + SMK_PAD_RETRIG) {
-            smk__padq(p, 0);                                /* the held note ends */
-            fm1_in.pad_st[p] = 1;                           /* and this tap gets a fresh peak window */
-            fm1_in.pad_peak[p] = (uint16_t)raw;
-            fm1_in.pad_low[p] = 0;
-            return;
-        }
-    }
-    fm1_in.pad_held[p] = (uint16_t)((int32_t)fm1_in.pad_held[p] + (d > 0 ? d / 8 : d / 16));
-    fm1_in.pad_h[p][fm1_in.pad_hidx[p]] = (uint16_t)v;
-    fm1_in.pad_hidx[p] = (uint8_t)((fm1_in.pad_hidx[p] + 1u) & 3u);
     fm1_in.pad_press[p] = (uint8_t)(raw <= 0x200u ? raw >> 4 : (raw - 0x200u) / 4u + 32u > 127u ? 127u
                                                                          : (raw - 0x200u) / 4u + 32u);
     if (!fm1_in.pad_blk[p] && raw < base + SMK_PAD_OFF) {

@@ -96,10 +96,10 @@ int main(void)
     check(ok, "the ring model still swings over the release level 50 samples on");
 
     run(two, 2, 800, 120);
-    check(presses == 2, "a second tap 50 ms after the first: two hits");
+    check(presses == 1, "a second tap during the first ring: one note (the base firmware's behaviour)");
 
     run(later, 2, 800, 120);
-    check(presses == 2, "a second tap 75 ms after: two hits");
+    check(presses == 1, "a second tap before the pad lets go: one note");
 
     run(fast, 2, 800, 120);
     check(presses >= 1 && presses <= 2,
@@ -109,7 +109,7 @@ int main(void)
     run(one, 1, 200, 120);
     check(presses == 1, "a soft tap: one hit");
     run(two, 2, 200, 120);
-    check(presses == 2, "two soft taps 50 ms apart: two hits");
+    check(presses == 1, "two soft taps before the release: one note");
 
     /* holding a pad: one note, however long it is held; a new hit over the held fingers still plays */
     reset();
@@ -117,11 +117,11 @@ int main(void)
         sample(500, i);
     check(presses == 1, "a pad held down: one hit, no repeat");
     runh(10, 150, two, 2, 300, 120);
-    check(presses == 2, "a pad held, then hit again 50 ms on: two hits");
+    check(presses == 1, "a pad held, hit again while held: still one note (as the base firmware)");
     {
         static const int32_t spam[] = {0, 25, 50, 75, 100};
         runh(10, 150, spam, 5, 300, 180);
-        check(presses == 5, "two fingers on one held pad, 25 ms apart: every hit plays");
+        check(presses == 1, "two fingers on one held pad: one note, no retrigger");
     }
     reset();                                           /* a squeeze, not a tap: the level climbs slowly */
     for (i = 0; i < 200; i++)
@@ -135,16 +135,16 @@ int main(void)
     for (i = 0; i < 200; i++)
         sample(100 + i * 6 + ((i & 1) ? 40 : -40), i);
     check(presses == 1, "a noisy squeeze: one hit, no repeat");
-    reset();                                           /* a fast squeeze: the level climbs 15 a sample */
+    reset();                                           /* a fast squeeze: the level climbs 30 a sample */
     for (i = 0; i < 150; i++)
-        sample(100 + i * 15, i);
+        sample(100 + i * 30, i);
     check(presses == 1, "a fast squeeze: one hit, no repeat");
 
     /* light taps: the small ring must not come back as more hits */
     run(one, 1, 60, 200);
     check(presses == 1, "a light tap: one hit");
     run(two, 2, 60, 200);
-    check(presses == 2, "two light taps 50 ms apart: two hits");
+    check(presses == 1, "two light taps before the release: one note");
 
     /* idle samples before the tap: the latency is still three samples above the baseline */
     reset();
