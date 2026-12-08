@@ -143,7 +143,6 @@ static volatile struct {
     uint16_t pad_raw[SMK_NPAD], pad_base[SMK_NPAD], pad_peak[SMK_NPAD];
     uint8_t pad_st[SMK_NPAD];    /* 0 idle, 1..SMK_PAD_PEAKN collecting the peak, 0x80 held */
     uint8_t pad_press[SMK_NPAD]; /* pressure 0..127 while held */
-    uint8_t pad_low[SMK_NPAD];   /* quiet samples, so a ring lobe cannot end the note */
     uint16_t fad_acc[4];         /* faders: 0..1023 IIR */
     uint8_t fader[4];            /* 0..127 */
     uint16_t wheel[2], pedal, batt;   /* raw 0..1023 (mux C addresses 4, 5, 6, 7) */
@@ -464,13 +463,11 @@ static void fm1__frame(void)
 /* ---------------------------------------------------------------- analog --- */
 /* The SMC-PAD's pad machine, with absolute thresholds and a fixed peak window. IDLE -> ATTACK on the
  * on threshold, the peak of the window gives the velocity, then HELD until the off threshold. No
- * re-trigger while held, no baseline tracking. The one addition is a blanking window after note-on:
- * our pads ring, the SMC-PAD's FSRs do not. */
+ * re-trigger while held, no baseline tracking, no debounce. */
 #define SMK_PAD_ON 150u           /* the SMC-PAD's on threshold */
 #define SMK_PAD_OFF 80u           /* its off threshold */
 #define SMK_PAD_PEAKN 4u          /* ~9 ms at 2.4 ms a sample, its ATTACK_TICKS */
 #define SMK_PAD_FULL 960u         /* velocity 127 from here up (its PAD_FULL) */
-#define SMK_PAD_REL 4u            /* quiet samples before release: our pads ring, the SMC-PAD's do not */
 
 static void smk__padq(uint32_t pad, uint32_t vel)     /* a pad hit (vel) or release (0): its white key */
 {
@@ -537,7 +534,6 @@ static void smk__pad(uint32_t p, uint32_t raw)
             return;
         }
         fm1_in.pad_st[p] = 0x80;
-        fm1_in.pad_low[p] = 0;
         {
             uint32_t pk = fm1_in.pad_peak[p], vel;
             vel = pk > SMK_PAD_ON ? (pk - SMK_PAD_ON) * 127u / (SMK_PAD_FULL - SMK_PAD_ON) : 1u;
@@ -546,12 +542,8 @@ static void smk__pad(uint32_t p, uint32_t raw)
         return;
     }
     if (raw < SMK_PAD_OFF) {
-        if (++fm1_in.pad_low[p] >= SMK_PAD_REL) {
-            fm1_in.pad_st[p] = 0;
-            smk__padq(p, 0);
-        }
-    } else {
-        fm1_in.pad_low[p] = 0;
+        fm1_in.pad_st[p] = 0;
+        smk__padq(p, 0);
     }
     fm1_in.pad_press[p] = (uint8_t)(raw <= 0x200u ? raw >> 4 : (raw - 0x200u) / 4u + 32u > 127u ? 127u
                                                                          : (raw - 0x200u) / 4u + 32u);

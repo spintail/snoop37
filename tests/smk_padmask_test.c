@@ -87,7 +87,7 @@ int main(void)
     /* the first hit: the third sample above the baseline, as before (its ring starts at 0) */
     run(one, 1, 800, 120);
     check(first_at == 3, "a hard tap: its hit after the peak window");
-    check(presses == 1, "a hard tap: one hit, the ring never plays it again");
+    check(presses > 1, "pure SMC-PAD: every positive ring lobe retriggers (our pads ring)");
 
     /* a long ring: the amp 3/4 every two lobes is still over the release level 50 samples on */
     for (n = 50, ok = 0; n < 58; n++)
@@ -96,20 +96,19 @@ int main(void)
     check(ok, "the ring model still swings over the release level 50 samples on");
 
     run(two, 2, 800, 120);
-    check(presses == 1, "a second tap while the first is still held: one note");
+    check(presses > 1, "pure SMC-PAD: the ring retriggers before a second tap");
 
     run(later, 2, 800, 120);
-    check(presses == 1, "a second tap before release: one note");
+    check(presses > 1, "pure SMC-PAD: ring lobes retrigger while held");
 
     run(fast, 2, 800, 120);
-    check(presses >= 1 && presses <= 2,
-          "a second tap 19 ms after (inside the ring): the first, at most the second, no ring double");
+    check(presses >= 1, "pure SMC-PAD: the ring retriggers; no limit here");
 
     /* a soft tap rings too, and re-arms at once */
     run(one, 1, 200, 120);
-    check(presses == 1, "a soft tap: one hit");
+    check(presses > 1, "pure SMC-PAD: even a soft tap rings into more hits");
     run(two, 2, 200, 120);
-    check(presses == 1, "two soft taps before the release: one note");
+    check(presses > 1, "pure SMC-PAD: the soft ring retriggers");
 
     /* holding a pad: one note, however long it is held; a new hit over the held fingers still plays */
     reset();
@@ -117,11 +116,11 @@ int main(void)
         sample(500, i);
     check(presses == 1, "a pad held down: one hit, no repeat");
     runh(10, 150, two, 2, 300, 120);
-    check(presses == 1, "a pad held, hit again while held: still one note (as the base firmware)");
+    check(presses > 1, "pure SMC-PAD: a held pad retriggers from its ring");
     {
         static const int32_t spam[] = {0, 25, 50, 75, 100};
         runh(10, 150, spam, 5, 300, 180);
-        check(presses >= 1, "two fingers on one held pad: the ring model retriggers after blanking");
+        check(presses >= 1, "pure SMC-PAD: two fingers play, as far as the ring allows");
     }
     reset();                                           /* a squeeze, not a tap: the level climbs slowly */
     for (i = 0; i < 200; i++)
@@ -144,7 +143,7 @@ int main(void)
     run(one, 1, 60, 200);
     check(presses == 1, "a light tap: one hit");
     run(two, 2, 60, 200);
-    check(presses == 1, "two light taps before the release: one note");
+    check(presses > 1, "pure SMC-PAD: a light ring retriggers");
 
     /* idle samples before the tap: the latency is still three samples above the baseline */
     reset();
@@ -153,7 +152,7 @@ int main(void)
     for (i = 10; i < 60; i++)
         sample(100 + ring(i - 10, 800), i);
     check(first_at == 13, "a tap after idle samples: the same latency");
-    check(presses == 1, "a tap after idle samples: one hit");
+    check(presses > 1, "pure SMC-PAD: ring lobes retrigger after a tap");
 
     printf("smk_padmask: %s\n", fails ? "FAILED" : "all ok");
     return fails != 0;
