@@ -142,6 +142,7 @@ static volatile struct {
     int16_t enc_steps[FM1_NENC];
     uint16_t pad_raw[SMK_NPAD], pad_base[SMK_NPAD], pad_peak[SMK_NPAD];
     uint8_t pad_st[SMK_NPAD];    /* 0 idle, 1..SMK_PAD_PEAKN collecting the peak, 0x80 held */
+    uint8_t pad_low[SMK_NPAD];   /* quiet samples, for the release */
     uint8_t pad_press[SMK_NPAD]; /* pressure 0..127 while held */
     uint16_t fad_acc[4];         /* faders: 0..1023 IIR */
     uint8_t fader[4];            /* 0..127 */
@@ -469,8 +470,9 @@ static void fm1__frame(void)
  * velocity comes from the unit's factory 5-point curve in USRTRIM (the SMC-PAD uses a fixed 150/80
  * and a linear curve because its FSRs read 0 at rest). */
 #define SMK_PAD_PEAKN 4u          /* ~9 ms at 2.4 ms a sample, the SMC-PAD's ATTACK_TICKS */
-#define SMK_PAD_ON 50u            /* over the baseline: 150 at a 100 baseline, the SMC-PAD's on level */
-#define SMK_PAD_OFF 25u           /* under the baseline: 75, its 80 off level */
+#define SMK_PAD_ON 32u            /* over the baseline: 132 at 100; the reference port had 24 */
+#define SMK_PAD_OFF 16u           /* under it: 84 */
+#define SMK_PAD_REL 4u            /* quiet samples, so one ring trough is not a release */
 
 static void smk__padq(uint32_t pad, uint32_t vel)     /* a pad hit (vel) or release (0): its white key */
 {
@@ -546,8 +548,12 @@ static void smk__pad(uint32_t p, uint32_t raw)
         return;
     }
     if (raw + SMK_PAD_OFF < base) {
-        fm1_in.pad_st[p] = 0;
-        smk__padq(p, 0);
+        if (++fm1_in.pad_low[p] >= SMK_PAD_REL) {
+            fm1_in.pad_st[p] = 0;
+            smk__padq(p, 0);
+        }
+    } else {
+        fm1_in.pad_low[p] = 0;
     }
     fm1_in.pad_press[p] = (uint8_t)(raw <= 0x200u ? raw >> 4 : (raw - 0x200u) / 4u + 32u > 127u ? 127u
                                                                          : (raw - 0x200u) / 4u + 32u);
