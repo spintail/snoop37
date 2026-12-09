@@ -314,6 +314,8 @@ static void fm1_input_init(void)
     SMK_SPI2_CON |= 1u;
     for (i = 0; i < FM1_NENC; i++)
         fm1_in.enc_last[i] = 0xFF;
+    for (i = 0; i < SMK_NPAD; i++)
+        fm1_in.pad_base[i] = 100u;                               /* the rest, tracked from here */
     smk_col = 0;
     smk__shift(0);                                               /* the first word: latched on the first tick */
 }
@@ -464,13 +466,18 @@ static void fm1__frame(void)
 /* ---------------------------------------------------------------- analog --- */
 /* The pad machine from the SMC-PAD (open-smc-pad, smcpad_hw.c): IDLE -> ATTACK over the on threshold,
  * a fixed peak window gives the velocity, then HELD until the off threshold. No re-trigger while
- * held, no baseline tracking. A release takes four quiet samples: one low lobe of the pad's signal
- * ends nothing. */
-#define SMK_PAD_ON 150u           /* the SMC-PAD's on threshold */
-#define SMK_PAD_OFF 80u           /* its off threshold */
-#define SMK_PAD_PEAKN 4u          /* ~9 ms at 2.4 ms a sample, its ATTACK_TICKS */
-#define SMK_PAD_FULL 960u         /* velocity 127 from here up (its PAD_FULL) */
+ * held. A release takes four quiet samples: one low lobe of the pad's signal ends nothing.
+ *
+ * The thresholds are over each pad's tracked rest baseline, not absolute, and the velocity goes
+ * through the unit's factory 5-point curve (USRTRIM): the SMC-PAD could use fixed 150/80 and a
+ * linear map because its pads read alike, but a baseline drifts with temperature, humidity and age,
+ * and pads differ unit to unit. The baseline only follows samples near rest, so a hit or a ring
+ * trough never moves it. */
+#define SMK_PAD_ON 50u            /* over the baseline: 150 at a 100 rest, the tested level */
+#define SMK_PAD_OFF 20u           /* under it: 80 at a 100 rest */
+#define SMK_PAD_PEAKN 4u          /* ~9 ms at 2.4 ms a sample, the SMC-PAD's ATTACK_TICKS */
 #define SMK_PAD_REL 4u            /* quiet samples before the release */
+#define SMK_PAD_TRACK 32u         /* the baseline moves a 32nd of the way, a sample: slow drift, not a press */
 
 static void smk__padq(uint32_t pad, uint32_t vel)     /* a pad hit (vel) or release (0): its white key */
 {
@@ -520,12 +527,17 @@ static void smk__padq(uint32_t pad, uint32_t vel)     /* a pad hit (vel) or rele
 
 static void smk__pad(uint32_t p, uint32_t raw)
 {
-    uint32_t st = fm1_in.pad_st[p];
+    uint32_t st = fm1_in.pad_st[p], base = fm1_in.pad_base[p];
+    int32_t d = (int32_t)raw - (int32_t)base;
     fm1_in.pad_raw[p] = (uint16_t)raw;
     if (st == 0u) {
-        if (raw > SMK_PAD_ON) {
+        if (d > (int32_t)SMK_PAD_ON) {
             fm1_in.pad_st[p] = 1;
             fm1_in.pad_peak[p] = (uint16_t)raw;
+        } else if (d > -(int32_t)SMK_PAD_ON) {
+            /* a sample inside the trigger band is rest (its drift: temperature, humidity, age),
+             * followed slowly; a hit or a ring trough is outside it and never moves the baseline */
+            fm1_in.pad_base[p] = (uint16_t)((int32_t)base + d / (int32_t)SMK_PAD_TRACK);
         }
         return;
     }
@@ -538,14 +550,10 @@ static void smk__pad(uint32_t p, uint32_t raw)
         }
         fm1_in.pad_st[p] = 0x80;
         fm1_in.pad_low[p] = 0;
-        {
-            uint32_t pk = fm1_in.pad_peak[p], vel;
-            vel = pk > SMK_PAD_ON ? (pk - SMK_PAD_ON) * 127u / (SMK_PAD_FULL - SMK_PAD_ON) : 1u;
-            smk__padq(p, vel < 1u ? 1u : vel > 127u ? 127u : vel);
-        }
+        smk__padq(p, smk_vel7(smk_curve(smk_trim_pad[p], fm1_in.pad_peak[p])));
         return;
     }
-    if (raw < SMK_PAD_OFF) {
+    if (raw + SMK_PAD_OFF < base) {
         if (++fm1_in.pad_low[p] >= SMK_PAD_REL) {
             fm1_in.pad_st[p] = 0;
             smk__padq(p, 0);

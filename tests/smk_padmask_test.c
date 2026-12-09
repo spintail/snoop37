@@ -146,6 +146,15 @@ int main(void)
     run(two, 2, 60, 200);
     check(presses == 1, "two light taps before the release: one note");
 
+    /* an aged pad whose rest has drifted up: the baseline follows, no hit at rest, the hit after */
+    reset();
+    for (i = 0; i < 200; i++)
+        sample(140, i);
+    check(presses == 0, "a rest drifted up to 140: no hit at rest (the baseline follows)");
+    for (i = 200; i < 240; i++)
+        sample(140 + ring(i - 200, 80), i);
+    check(presses == 1, "then a hit over that rest: one");
+
     /* idle samples before the tap: the latency is still three samples above the baseline */
     reset();
     for (i = 0; i < 10; i++)
