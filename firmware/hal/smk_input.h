@@ -469,7 +469,6 @@ static void fm1__frame(void)
 #define SMK_PAD_ON 150u           /* the SMC-PAD's on threshold */
 #define SMK_PAD_OFF 80u           /* its off threshold */
 #define SMK_PAD_PEAKN 4u          /* ~9 ms at 2.4 ms a sample, its ATTACK_TICKS */
-#define SMK_PAD_FULL 960u         /* velocity 127 from here up (its PAD_FULL) */
 #define SMK_PAD_REL 4u            /* quiet samples before the release */
 
 static void smk__padq(uint32_t pad, uint32_t vel)     /* a pad hit (vel) or release (0): its white key */
@@ -538,11 +537,7 @@ static void smk__pad(uint32_t p, uint32_t raw)
         }
         fm1_in.pad_st[p] = 0x80;
         fm1_in.pad_low[p] = 0;
-        {
-            uint32_t pk = fm1_in.pad_peak[p], vel;
-            vel = pk > SMK_PAD_ON ? (pk - SMK_PAD_ON) * 127u / (SMK_PAD_FULL - SMK_PAD_ON) : 1u;
-            smk__padq(p, vel < 1u ? 1u : vel > 127u ? 127u : vel);
-        }
+        smk__padq(p, smk_vel7(smk_curve(smk_trim_pad[p], fm1_in.pad_peak[p])));
         return;
     }
     if (raw < SMK_PAD_OFF) {
