@@ -473,8 +473,8 @@ static void fm1__frame(void)
  * linear map because its pads read alike, but a baseline drifts with temperature, humidity and age,
  * and pads differ unit to unit. The baseline only follows samples near rest, so a hit or a ring
  * trough never moves it. */
-#define SMK_PAD_ON 50u            /* over the baseline: 150 at a 100 rest, the tested level */
-#define SMK_PAD_OFF 20u           /* under it: 80 at a 100 rest */
+#define SMK_PAD_ON 24u            /* over the baseline: the stock SMK port's margin */
+#define SMK_PAD_OFF 12u           /* under it (the stock port released at +12, above rest) */
 #define SMK_PAD_PEAKN 4u          /* ~9 ms at 2.4 ms a sample, the SMC-PAD's ATTACK_TICKS */
 #define SMK_PAD_REL 4u            /* quiet samples before the release */
 #define SMK_PAD_TRACK 32u         /* the baseline moves a 32nd of the way, a sample: slow drift, not a press */
