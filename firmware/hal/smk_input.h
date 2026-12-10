@@ -474,7 +474,7 @@ static void fm1__frame(void)
  * and pads differ unit to unit. The baseline only follows samples near rest, so a hit or a ring
  * trough never moves it. */
 #define SMK_PAD_ON 24u            /* over the baseline: the stock SMK port's margin */
-#define SMK_PAD_OFF 12u           /* under it (the stock port released at +12, above rest) */
+#define SMK_PAD_OFF 12u           /* over it: the stock port's release level */
 #define SMK_PAD_PEAKN 4u          /* ~9 ms at 2.4 ms a sample, the SMC-PAD's ATTACK_TICKS */
 #define SMK_PAD_REL 4u            /* quiet samples before the release */
 #define SMK_PAD_TRACK 32u         /* the baseline moves a 32nd of the way, a sample: slow drift, not a press */
@@ -553,7 +553,7 @@ static void smk__pad(uint32_t p, uint32_t raw)
         smk__padq(p, smk_vel7(smk_curve(smk_trim_pad[p], fm1_in.pad_peak[p])));
         return;
     }
-    if (raw + SMK_PAD_OFF < base) {
+    if (raw < base + SMK_PAD_OFF) {
         if (++fm1_in.pad_low[p] >= SMK_PAD_REL) {
             fm1_in.pad_st[p] = 0;
             smk__padq(p, 0);
